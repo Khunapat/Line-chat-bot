@@ -98,7 +98,10 @@ export class DriveArchive {
 
   /** `<root>/YYYY-MM-DD` (created on demand). */
   async dayFolder(date = new Date()) {
-    return this.findOrCreateFolder(this.todayKey(date), await this.rootFolder());
+    const key = this.todayKey(date);
+    const id = await this.findOrCreateFolder(key, await this.rootFolder());
+    if (this._ownFolders && !this._ownFolders.value.days.includes(id)) this._ownFolders.value.days.unshift(id);
+    return id;
   }
 
   async dataFolder() {
@@ -244,31 +247,58 @@ export class DriveArchive {
   // --------------------------------------------------------------- search
 
   /**
-   * Find archived files whose name contains every word of `query`
-   * (case-insensitive). Falls back to Drive's full-text search when nothing
-   * matches by name. Only files in this archive's own folder tree count: the
-   * app's Drive access also covers the owner's other archives (a personal
-   * one, other groups, a group's private health folder), which must not show
-   * up here. Notes and JSON state are excluded.
+   * This archive's folders: the root and its day folders (newest first).
+   * Cached briefly. The app's Drive access also covers the owner's other
+   * archives (a personal one, other groups, a group's private health folder),
+   * so file lists are always limited to these folders.
    */
-  async findFiles(query, limit = 5) {
-    const terms = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
-    if (terms.length === 0) return this.recentFiles(limit);
-    const mine = (await this.allFiles()).filter(isListable);
-    const byName = mine.filter((f) => terms.every((t) => String(f.name || '').toLowerCase().includes(t)));
-    if (byName.length) return newestFirst(byName).slice(0, limit);
-    const ids = new Set(mine.map((f) => f.id));
-    const fullText = [
-      `mimeType != '${FOLDER_MIME}'`,
-      'trashed = false',
-      `fullText contains '${escapeQuery(terms.join(' '))}'`,
-    ].join(' and ');
-    return (await this.list(fullText, 50)).filter((f) => ids.has(f.id)).slice(0, limit);
+  async ownFolders({ cacheMs = 60_000 } = {}) {
+    if (this._ownFolders && Date.now() - this._ownFolders.at < cacheMs) return this._ownFolders.value;
+    const rootId = await this.rootFolder();
+    const days = [];
+    let pageToken;
+    do {
+      const { data } = await this.drive.files.list({
+        q: `'${rootId}' in parents and mimeType = '${FOLDER_MIME}' and trashed = false`,
+        fields: 'nextPageToken, files(id, name)', pageSize: 1000, pageToken, orderBy: 'name desc',
+      });
+      days.push(...(data.files || []).filter((f) => f.name !== DATA_FOLDER).map((f) => f.id));
+      pageToken = data.nextPageToken;
+    } while (pageToken);
+    const value = { rootId, days };
+    this._ownFolders = { value, at: Date.now() };
+    return value;
   }
 
-  /** Most recently archived files in this archive's tree (excluding notes / state). */
+  /** Files matching `terms` inside this archive's folders, newest first (a few folders per query). */
+  async listOwn(terms, limit) {
+    const { rootId, days } = await this.ownFolders();
+    const folders = [rootId, ...days];
+    const out = [];
+    for (let i = 0; i < folders.length && out.length < limit; i += 40) {
+      const inFolders = folders.slice(i, i + 40).map((id) => `'${id}' in parents`).join(' or ');
+      out.push(...await this.list([`(${inFolders})`, `mimeType != '${FOLDER_MIME}'`, 'trashed = false', ...terms].join(' and '), limit * 2));
+    }
+    return newestFirst(out.filter(isListable)).slice(0, limit);
+  }
+
+  /**
+   * Find archived files whose name contains every word of `query`
+   * (case-insensitive on Drive's side). Falls back to full-text search when
+   * nothing matches by name. Only this archive's files count; notes and JSON
+   * state are excluded.
+   */
+  async findFiles(query, limit = 5) {
+    const words = String(query || '').trim().split(/\s+/).filter(Boolean);
+    if (words.length === 0) return this.recentFiles(limit);
+    const byName = await this.listOwn(words.map((t) => `name contains '${escapeQuery(t)}'`), limit);
+    if (byName.length) return byName;
+    return this.listOwn([`fullText contains '${escapeQuery(words.join(' '))}'`], limit);
+  }
+
+  /** Most recently archived files in this archive (excluding notes / state). */
   async recentFiles(limit = 5) {
-    return newestFirst((await this.allFiles()).filter(isListable)).slice(0, limit);
+    return this.listOwn([], limit);
   }
 
   async list(q, limit) {
@@ -324,6 +354,17 @@ export class DriveArchive {
     const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
     if (!resp.ok) return null;
     return { body: Buffer.from(await resp.arrayBuffer()), contentType: resp.headers.get('content-type') || 'image/jpeg' };
+  }
+
+  /** Move a file the app made elsewhere (e.g. a group's health folder) into today's folder of this archive. */
+  async adoptFile(fileId, date = new Date()) {
+    const dayId = await this.dayFolder(date);
+    const { data: cur } = await this.drive.files.get({ fileId, fields: 'parents' });
+    const { data } = await this.drive.files.update({
+      fileId, addParents: dayId, removeParents: (cur.parents || []).join(','), fields: FILE_FIELDS,
+    });
+    this._allFiles = null;
+    return decorate(data, this.todayKey(date));
   }
 
   /** Move a file to the Drive trash (it can be restored there for 30 days). */

@@ -561,7 +561,7 @@ async function handleEventIn(event) {
       case 'text':
         if (chatType !== 'user' && !addressedToBot(message)) {
           // A blood-pressure group logs "128/82 72" without @JaiJa; other chatter stays quiet.
-          const typed = tenant.bpLog ? parseBpText(message.text) : null;
+          const typed = tenant.bpLog && !bpQuestion(message.text) ? parseBpText(message.text) : null;
           if (!typed) return;
           if (!(await handleBpText(typed, ctx, { mentioned: false }))) return; // "บ้านเลขที่ 99/45": not a reading
           break;
@@ -715,10 +715,7 @@ async function handleText(text, ctx) {
   if (ctx.tenant?.bpLog && ctx.chatType !== 'user') {
     // "140/90 สูงไหม" is a question for the AI, not a value to log.
     const typed = bpQuestion(trimmed) ? null : parseBpText(trimmed);
-    if (typed) {
-      await handleBpText(typed, ctx, { mentioned: true });
-      return;
-    }
+    if (typed && (await handleBpText(typed, ctx, { mentioned: true }))) return;
   }
 
   if (/^(?:เชื่อม|connect)\s*(drive|google|ไดรฟ์)/i.test(trimmed)) {
@@ -1063,8 +1060,9 @@ async function handlePostback(event, ctx) {
       if (!ctx.tenant?.bpLog || ctx.chatType === 'user') return void ctx.attachments.push(textMessage(L('b_bp_gone')));
       const r = await bp.getReading(ctx.svc, id);
       if (!r) return void ctx.attachments.push(textMessage(L('b_bp_gone')));
-      if (r.fileId && r.status === 'ok') {
-        const c = await bp.resetToCheck(ctx.svc, id, { userId: ctx.userId, now: ctx.now });
+      if (r.fileId) {
+        // Already waiting (a double tap, or someone else tapped the same card): nothing to clear again.
+        const c = r.status === 'ok' ? await bp.resetToCheck(ctx.svc, id, { userId: ctx.userId, now: ctx.now }) : r;
         ctx.attachments.push(bpCheckCard(c, { title: L('b_bp_resetTitle') }));
         return;
       }
@@ -1073,12 +1071,11 @@ async function handlePostback(event, ctx) {
       return;
     }
     case 'bp_drop': {
-      // A photo waiting for numbers that should not be in the log at all (not a monitor, wrong group).
+      // A photo waiting for numbers that is not a monitor after all: an ordinary group photo.
       if (!ctx.tenant?.bpLog || ctx.chatType === 'user') return void ctx.attachments.push(textMessage(L('b_bp_gone')));
-      const r = await bp.getReading(ctx.svc, id);
-      if (!r || r.status !== 'check') return void ctx.attachments.push(textMessage(L('b_bp_gone')));
-      await bp.deleteReading(ctx.svc, id);
-      ctx.attachments.push(textMessage(L('b_bp_dropped')));
+      const removed = await bp.releasePhoto(ctx.svc, id);
+      if (!removed) return void ctx.attachments.push(textMessage(L('b_bp_gone')));
+      ctx.attachments.push(textMessage(removed.file ? L('b_bp_dropped') : L('b_bp_droppedKept')));
       return;
     }
     case 'bp_ok': {
@@ -1762,21 +1759,26 @@ async function senderName(ctx) {
   return name;
 }
 
-/** "เมื่อวาน" / "เมื่อคืน" / "เมื่อวานซืน" move the reading's time; otherwise it is now. */
+/** Time words ("เมื่อวาน", "เมื่อคืน", "เมื่อเช้า", "เมื่อวานซืน") move the reading's time; otherwise it is now. */
 function bpTakenAt(when, now) {
-  if (when === 'yesterday') return new Date(now.getTime() - 86_400_000).toISOString();
-  if (when === 'daybefore') return new Date(now.getTime() - 2 * 86_400_000).toISOString();
-  if (when === 'lastnight') {
-    const z = zoned(now, tz);
-    const y = new Date(Date.parse(`${z.key}T12:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
-    return zonedToUtc(y, '21:00', tz);
+  const z = zoned(now, tz);
+  const dayAgo = (n) => new Date(Date.parse(`${z.key}T12:00:00Z`) - n * 86_400_000).toISOString().slice(0, 10);
+  switch (when) {
+    case 'yesterday': return new Date(now.getTime() - 86_400_000).toISOString();
+    case 'daybefore': return new Date(now.getTime() - 2 * 86_400_000).toISOString();
+    case 'lastnight': return zonedToUtc(dayAgo(1), '21:00', tz);
+    case 'yesterdaymorning': return zonedToUtc(dayAgo(1), '07:30', tz);
+    case 'yesterdayevening': return zonedToUtc(dayAgo(1), '19:00', tz);
+    // "this morning" typed later in the day; before 11:00 it is now
+    case 'morning': return Number(z.hm.slice(0, 2)) >= 11 ? zonedToUtc(z.key, '07:30', tz) : now.toISOString();
+    default: return now.toISOString();
   }
-  return now.toISOString();
 }
 
 /**
  * Typed values in a blood-pressure group. They first fill the sender's photo
- * that is waiting for numbers, with or without @JaiJa. Otherwise, without
+ * that is waiting for numbers, with or without @JaiJa (without it, the message
+ * must be just the numbers and a few words, and not a question). Otherwise, without
  * @JaiJa, the message must be just a reading that looks like blood pressure,
  * and a name in front must be one the group already logs for (or a family
  * word, or the sender), so "บ้านเลขที่ 99/45" is not logged. Returns true
@@ -1784,7 +1786,9 @@ function bpTakenAt(when, now) {
  */
 async function handleBpText(typed, ctx, { mentioned }) {
   const pending = await bp.pendingCheck(ctx.svc, ctx.userId, { now: ctx.now });
-  if (!mentioned && !pending && (!typed.strict || !typed.signal)) return false;
+  // Without @JaiJa only a message that is just a reading (and a few words) counts;
+  // for a photo waiting for numbers it need not look like blood pressure.
+  if (!mentioned && (!typed.strict || (!pending && !typed.signal))) return false;
   const sender = await senderName(ctx);
   const who = bpMatchPerson(typed.person, { people: await bp.people(ctx.svc), sender });
   if (pending) {
@@ -1795,8 +1799,11 @@ async function handleBpText(typed, ctx, { mentioned }) {
     return true;
   }
   if (!mentioned && who === null) return false;
-  // Told to the bot, a new name is taken as given ("@JaiJa น้องมิว 120/80").
-  const person = (who ?? bpCleanName(typed.person)) || sender;
+  // Told to the bot, a new name is taken as given ("@JaiJa น้องมิว 120/80"):
+  // one short word. Anything longer is a sentence, for the AI to answer.
+  const fresh = who === null ? bpCleanName(typed.person) : '';
+  if (who === null && (fresh.length > 12 || /\s/.test(fresh))) return false;
+  const person = (who ?? fresh) || sender;
   const r = await bp.addReading(ctx.svc, {
     sys: typed.sys, dia: typed.dia, pulse: typed.pulse, person,
     userId: ctx.userId, source: 'text', takenAt: bpTakenAt(typed.when, ctx.now),
@@ -1849,26 +1856,27 @@ async function handleBpPhoto(message, ctx) {
     // The same screen sent again: nothing new to keep (and nothing uploaded).
     const resend = bp.findResend(list, { ...fields, person, userId: ctx.userId, source: 'photo', createdAt: ctx.now.toISOString() });
     if (resend) return void dup(resend);
-    // The numbers were typed a moment ago: this photo belongs to that reading.
-    if (bp.typedMatch(list, fields, { now: ctx.now })) {
+    // The numbers were typed a moment ago (by the sender or for them): this photo belongs to that reading.
+    const who = { now: ctx.now, userId: ctx.userId, person };
+    if (bp.typedMatch(list, fields, who)) {
       const saved = await upload();
-      const attached = await bp.attachPhotoToTyped(ctx.svc, { ...fields, fileId: saved.id, fileName: saved.name }, { now: ctx.now });
+      const attached = await bp.attachPhotoToTyped(ctx.svc, { ...fields, fileId: saved.id, fileName: saved.name }, who);
       if (attached) return void shown(attached, L('b_bp_photoAdded'));
-      await bp.dropPhoto(ctx.svc, saved.id);
-      return void ctx.attachments.push(textMessage(L('b_error')));
+      return addPhotoReading(saved); // that reading changed meanwhile: log the photo itself
     }
   }
-  const saved = await upload();
-  const r = await bp.addReading(ctx.svc, { ...fields, person, userId: ctx.userId, fileId: saved.id, fileName: saved.name, source: 'photo' }, { now: ctx.now });
-  if (r.duplicate) {
-    // Saved by someone else in the meantime: keep the photo with it, or drop the copy.
-    const withPhoto = r.duplicate.fileId ? null : await bp.attachPhoto(ctx.svc, r.duplicate.id, { fileId: saved.id, fileName: saved.name }, { now: ctx.now });
-    if (withPhoto) return void shown(withPhoto, L('b_bp_photoAdded'));
-    await bp.dropPhoto(ctx.svc, saved.id);
-    return void dup(r.duplicate);
-  }
-  if (r.reading.status === 'ok') shown(r.reading);
-  else {
+  return addPhotoReading(await upload());
+
+  async function addPhotoReading(saved) {
+    const r = await bp.addReading(ctx.svc, { ...fields, person, userId: ctx.userId, fileId: saved.id, fileName: saved.name, source: 'photo' }, { now: ctx.now });
+    if (r.duplicate) {
+      // Saved by someone else in the meantime: keep the photo with it, or drop the copy.
+      const withPhoto = r.duplicate.fileId ? null : await bp.attachPhoto(ctx.svc, r.duplicate.id, { fileId: saved.id, fileName: saved.name }, { now: ctx.now });
+      if (withPhoto) return void shown(withPhoto, L('b_bp_photoAdded'));
+      await bp.dropPhoto(ctx.svc, saved.id);
+      return void dup(r.duplicate);
+    }
+    if (r.reading.status === 'ok') return void shown(r.reading);
     ctx.attachments.push(bpCheckCard(r.reading, { noAi }));
     if (ctx.aiLimited) ctx.attachments.push(textMessage(L('b_aiLimitedFile')));
   }

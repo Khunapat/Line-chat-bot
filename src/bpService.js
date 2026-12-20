@@ -171,15 +171,25 @@ export function findResend(list, e) {
 
 /**
  * The typed reading a monitor photo shows, if it has no photo yet: the same
- * numbers (a typed reading may leave out the pulse), typed by anyone in the
- * last 20 minutes or measured within 20 minutes of the monitor's clock.
+ * numbers (a typed reading may leave out the pulse), typed by the same sender
+ * or for them (`person` is the photo sender's name), and either typed in the
+ * last 20 minutes or measured within 20 minutes of the monitor's clock. A
+ * reading typed with a time word ("เมื่อคืน") also needs the monitor clock to
+ * be within a few hours of it, so today's photo never joins yesterday's value.
  */
-export function typedMatch(list, fields, { now = new Date() } = {}) {
+export function typedMatch(list, fields, { now = new Date(), userId = '', person = '' } = {}) {
   const t = Date.parse(fields.takenAt);
-  const within = (a, b) => Math.abs(a - b) <= ATTACH_MS;
-  return sortNewest(list).find((x) => x.status === 'ok' && !x.fileId && x.sys === fields.sys && x.dia === fields.dia
-    && (!x.pulse || !fields.pulse || x.pulse === fields.pulse)
-    && (within(Date.parse(x.createdAt || x.takenAt), now.getTime()) || within(Date.parse(x.takenAt), t))) || null;
+  const within = (a, b, ms = ATTACH_MS) => Math.abs(a - b) <= ms;
+  return sortNewest(list).find((x) => {
+    if (x.status !== 'ok' || x.fileId || x.sys !== fields.sys || x.dia !== fields.dia) return false;
+    if (x.pulse && fields.pulse && x.pulse !== fields.pulse) return false;
+    if (!(userId && x.userId === userId) && !(person && cleanPerson(x.person) === cleanPerson(person))) return false;
+    const typedAt = Date.parse(x.createdAt || x.takenAt);
+    const takenAt = Date.parse(x.takenAt);
+    if (within(takenAt, t)) return true;
+    const timeWord = !within(takenAt, typedAt);
+    return within(typedAt, now.getTime()) && (!timeWord || within(takenAt, t, 3 * 3_600_000));
+  }) || null;
 }
 
 /** Save a reading. Returns { reading } or { duplicate } when it repeats one (see findResend). */
@@ -212,9 +222,9 @@ export async function addReading(svc, fields, { now = new Date() } = {}) {
 }
 
 /** Attach a monitor photo to the typed reading it shows (see typedMatch). Returns that reading, or null. */
-export async function attachPhotoToTyped(svc, fields, { now = new Date() } = {}) {
+export async function attachPhotoToTyped(svc, fields, { now = new Date(), userId = '', person = '' } = {}) {
   return store(svc).update(DOC, [], (list) => {
-    const hit = typedMatch(list, fields, { now });
+    const hit = typedMatch(list, fields, { now, userId, person });
     const r = hit && list.find((x) => x.id === hit.id);
     if (!r) return null;
     Object.assign(r, { fileId: fields.fileId, fileName: fields.fileName || '', displayTime: fields.displayTime || r.displayTime || '', updatedAt: now.toISOString() });
@@ -232,6 +242,26 @@ export async function attachPhoto(svc, id, { fileId, fileName = '' }, { now = ne
     Object.assign(r, { fileId, fileName, updatedAt: now.toISOString() });
     return structuredClone(r);
   });
+}
+
+/**
+ * "Not a monitor photo": the reading leaves the log and its photo becomes an
+ * ordinary group photo (moved into the group's own archive). Returns the
+ * removed reading, or null when it is gone or not waiting for numbers.
+ */
+export async function releasePhoto(svc, id) {
+  const removed = await store(svc).update(DOC, [], (list) => {
+    const i = list.findIndex((x) => x.id === id && x.status === 'check');
+    return i === -1 ? null : list.splice(i, 1)[0];
+  });
+  if (removed?.fileId && svc.health) {
+    try {
+      removed.file = await svc.drive.adoptFile(removed.fileId);
+    } catch (err) {
+      console.warn('moving a photo to the group folder failed', err?.code || err?.status || err?.name || 'error');
+    }
+  }
+  return removed;
 }
 
 /** Put a photo nobody needs (a resend saved a moment too early) in the Drive trash. */

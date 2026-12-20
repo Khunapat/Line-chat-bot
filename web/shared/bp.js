@@ -58,24 +58,32 @@ const asciiDigits = (s) => String(s || '').replace(/[๐-๙]/g, (c) => String(T
 
 // Words around typed values that say nothing about whose reading it is.
 // Latin words only as whole words (so "Chris" keeps its "hr"), longest first.
-const LATIN_FILLER = /\b(?:blood\s*pressure|mmhg|bpm|bp|pulse|pul|sys|dia|hr|pr|p|per|min|minute|this\s+morning|morning|evening|tonight|today|now)\b/gi;
+const LATIN_FILLER = /\b(?:blood\s*pressure|mmhg|bpm|bp|pulse|pul|sys|dia|hr|pr|p|morning|evening|tonight|today|latest|thanks|thank\s+you|ok(?:ay)?)\b/gi;
 // Longer Thai phrases are removed anywhere: Thai runs words together
 // ("ความดันแม่"). Short words that also sit inside names (ของ, วัด, เช้า) are
 // only dropped as a word of their own here; matchPerson tries them off a name.
-const THAI_FILLER = /(?:ความดัน(?:โลหิต)?|วัดได้|ชีพจร|หัวใจ|ครั้ง(?:\s*(?:\/|ต่อ)\s*นาที)?|ต่อ\s*นาที|วันนี้|เช้านี้|เย็นนี้|บ่ายนี้|คืนนี้|เมื่อเช้า(?:นี้)?|เมื่อกี้(?:นี้)?|ตอนเช้า|ตอนเย็น|ตอนบ่าย|ตอนค่ำ|ตอนกลางคืน|ตอนนี้|(?:ตอน|หลัง)?ตื่นนอน|หลังตื่น|ก่อนนอน|(?:ก่อน|หลัง)(?:อาหาร|กินข้าว)|อันนี้|รูปนี้|แก้เป็น)/g;
-const LONE_WORDS = new Set(['ของ', 'วัด', 'ค่า', 'ผล', 'เช้า', 'เย็น', 'บ่าย', 'ค่ำ', 'ดึก', 'กลางคืน', 'นี้', 'ตอน', 'night', 'am', 'pm', 'for', 'my']);
+const THAI_FILLER = /(?:ความดัน(?:โลหิต)?|วัดได้|ชีพจร|หัวใจ|ครั้ง(?:\s*(?:\/|ต่อ)\s*นาที)?|ต่อ\s*นาที|วันนี้|เช้านี้|เย็นนี้|บ่ายนี้|คืนนี้|เมื่อเช้า(?:นี้)?|เมื่อกี้(?:นี้)?|ตอนเช้า|ตอนเย็น|ตอนบ่าย|ตอนค่ำ|ตอนกลางคืน|ตอนนี้|(?:ตอน|หลัง)?ตื่นนอน|หลังตื่น|ก่อนนอน|(?:ก่อน|หลัง)(?:อาหาร|กินข้าว)|(?:ก่อน|หลัง)กินยา|(?:ค่า)?ล่าสุด|ขอบคุณ(?:ครับ|ค่ะ|คะ|มาก)?|โอเค|อันนี้|รูปนี้|แก้เป็น)/g;
+const LONE_WORDS = new Set(['ของ', 'วัด', 'ค่า', 'ผล', 'เช้า', 'เย็น', 'บ่าย', 'ค่ำ', 'ดึก', 'กลางคืน', 'นี้', 'ตอน', 'ใช่', 'night', 'am', 'pm', 'for', 'my']);
 // Polite particles, also drawn out ("ครับบบ", "ค่าา").
-const PARTICLE = '(?:ครับผม|คร้?ับ|ค้?าบ|คับ|ฮับ|ค่ะ|คะ|ค่า|นะ(?:คะ|ค่ะ|ครับ|คับ|จ๊ะ)?|จ้?า|จ้ะ|จ๊ะ|ฮะ|krub|kha|ka)';
+const PARTICLE = '(?:นะครับผม|ครับผม|คับผม|คร้?ับ|คร้?าบ|ค้?าบ|คับ|ฮับ|ค่ะ|คะ|ค่า|นะ(?:คะ|ค่ะ|ครับ|คับ|จ๊ะ)?|จ้?า|จ้ะ|จ๊ะ|ฮะ|krub|kha|ka)';
 const LONE_PARTICLE = new RegExp(`^${PARTICLE}$`, 'i');
-const TAIL_PARTICLE = new RegExp(`(.)${PARTICLE}$`, 'i');
-const TAIL_PARTICLE_SAFE = /(.)(?:ครับผม|คร้?ับ|ค้?าบ|คับ|ค่ะ|คะ|ค่า|นะ(?:คะ|ค่ะ|ครับ|คับ))$/; // not a bare นะ / จ้า: "มานะ" is a name
+// Stuck to a name only the unmistakable ones: not a bare นะ / จ้า ("มานะ", "จา" are names).
+const TAIL_PARTICLE_SAFE = /(.)(?:นะครับผม|ครับผม|คับผม|คร้?ับ|คร้?าบ|ค้?าบ|คับ|ค่ะ|คะ|ค่า|นะ(?:คะ|ค่ะ|ครับ|คับ))$/;
+/** A particle stuck to the end of a word, also drawn out ("แม่ค่าา"); a real double letter ("แนน") stays. */
+function stripTail(w) {
+  const d = drawnOut(w);
+  return TAIL_PARTICLE_SAFE.test(d) ? d.replace(TAIL_PARTICLE_SAFE, '$1') : w;
+}
 const PUNCT = /[:=,.()!?~"“”/\\\-]/g;
 const drawnOut = (w) => w.replace(/([\u0E00-\u0E7F])\1+$/u, '$1');
 // Time words: they move the reading's time, they are not a name. Longest first.
 const TIME_HINTS = [
   [/เมื่อวานซืน/, 'daybefore'],
   [/เมื่อคืน(?:นี้)?|last\s*night/i, 'lastnight'],
-  [/เมื่อวาน(?:นี้)?(?:\s*ตอน)?(?:\s*(?:เช้า|เย็น|บ่าย|ค่ำ))?|yesterday(?:\s+(?:morning|evening|night))?/i, 'yesterday'],
+  [/เมื่อวาน(?:นี้)?(?:\s*ตอน)?\s*เช้า|yesterday\s+morning/i, 'yesterdaymorning'],
+  [/เมื่อวาน(?:นี้)?(?:\s*ตอน)?\s*(?:เย็น|ค่ำ)|yesterday\s+evening/i, 'yesterdayevening'],
+  [/เมื่อวาน(?:นี้)?(?:\s*ตอน)?(?:\s*บ่าย)?|yesterday(?:\s+night)?/i, 'yesterday'],
+  [/เมื่อเช้า(?:นี้)?|เช้านี้|ตอนเช้า|this\s+morning/i, 'morning'],
 ];
 // Words that say the message is about blood pressure (so a bare "120/80" from an unmentioned chat is a reading).
 const BP_WORDS = /ความดัน|ชีพจร|หัวใจ|ครั้ง|\b(?:bp|sys\w*|dia\w*|pul(?:se)?|mmhg|bpm|blood\s*pressure)\b/i;
@@ -95,7 +103,8 @@ function cleanRest(rest) {
 /**
  * Values typed in chat: "128/82 72", "128/82 ชีพจร 72", "แม่ 135/88 p 80",
  * "SYS 128 DIA 82 PUL 72", "เมื่อคืน 140/90". Returns { sys, dia, pulse,
- * person, when: '' | 'yesterday' | 'lastnight' | 'daybefore', strict, signal }
+ * person, when: '' | 'morning' | 'yesterday' | 'yesterdaymorning' |
+ * 'yesterdayevening' | 'lastnight' | 'daybefore', strict, signal }
  * or null. `strict` means the message is nothing but a reading and at most a
  * short name; `signal` means it says it is blood pressure (a pulse, a word
  * like ความดัน / SYS, or a typical home-reading shape). A group logs a message
@@ -149,12 +158,11 @@ const norm = (x) => String(x || '').toLowerCase().replace(/\s+/g, '');
 /** Ways a typed name may be written: as is, then without "คุณ" / "my", particles or time words stuck to it. */
 function nameVariants(person) {
   const out = [person];
-  const strip = (w) => {
-    let x = drawnOut(w);
-    for (let i = 0; i < 2; i++) x = x.replace(TAIL_PARTICLE, '$1');
-    x = x.replace(/^(?:คุณ|ของ|ค่า|ผล|วัด)(?=.)/, '').replace(/(?<=.)(?:วัด)?(?:ตอน)?(?:เช้า|เย็น|บ่าย|ค่ำ|นี้)?$/, '');
-    return x;
-  };
+  // Only pieces that are never part of a name: "ยายเย็น" stays a name, "ยายวัดเย็น" is ยาย.
+  const strip = (w) => stripTail(stripTail(w))
+    .replace(/^(?:คุณ|ของ|ค่า|ผล)(?=.)/, '')
+    .replace(/(?<=.)(?:วัด(?:ตอน)?(?:เช้า|เย็น|บ่าย|ค่ำ)?|ตอน(?:เช้า|เย็น|บ่าย|ค่ำ)|นี้)$/, '')
+    .replace(/(?<=.)(?:ผม|หนู|เรา|ฉัน|ดิฉัน|เค้า)$/, '');
   const words = person.split(' ').filter((w) => !/^(?:my|for|of)$/i.test(w));
   out.push(words.map(strip).filter(Boolean).join(' '));
   return [...new Set(out)];
@@ -185,12 +193,15 @@ export function knownPerson(person, opts) {
 
 /** A new name typed to the bot, tidied: "น้องมิวค่ะ" → "น้องมิว" ("มานะ" stays). */
 export function cleanName(person) {
-  return String(person || '').split(' ').map((w) => drawnOut(w).replace(TAIL_PARTICLE_SAFE, '$1')).join(' ').trim();
+  return String(person || '').split(' ').map(stripTail).join(' ').trim();
 }
 
 /** A question about a reading ("140/90 สูงไหม"), for the AI to answer rather than a value to log. */
 export function bpQuestion(text) {
-  return /[?？]|ไหม|มั้ย|มั๊ย|หรือเปล่า|รึเปล่า|หรือยัง|ป่าว|ปกติ|อันตราย|ยังไง|อย่างไร|ทำไม|ควร|เท่าไหร่|is (?:it|this|that)\b|normal|should\b|why\b/i.test(String(text || ''));
+  // Question words at the end ("สูงไหมคะ"), not a nickname in front ("ไหม 120/80") or "ปกติดี".
+  const t = String(text || '').trim();
+  return /[?？]/.test(t) || /ทำไม|ยังไง|อย่างไร|^(?:is|are|should|why|what|how)\b/i.test(t)
+    || /(?:ไหม|มั้ย|มั๊ย|หรือเปล่า|รึเปล่า|หรือยัง|ป่าว|เท่าไหร่|เท่าไร)\s*(?:ครับ|ค่ะ|คะ|คับ|จ๊ะ|นะ)?\s*$/.test(t);
 }
 
 /** A reading is "current" for urgent advice when it was taken in the last few hours. */

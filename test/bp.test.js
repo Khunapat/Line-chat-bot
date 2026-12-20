@@ -190,10 +190,10 @@ test('a photo of a typed reading attaches to it; "wrong" keeps the photo and wai
   const now = new Date('2026-12-20T01:30:00Z');
   const typed = (await bp.addReading(svc, { sys: 131, dia: 84, pulse: 70, userId: 'U1', person: 'แม่', source: 'text', takenAt: now.toISOString() }, { now })).reading;
   const later = new Date(now.getTime() + 3 * 60_000);
-  const att = await bp.attachPhotoToTyped(svc, { sys: 131, dia: 84, pulse: 70, takenAt: later.toISOString(), fileId: 'p1', fileName: 'x.jpg' }, { now: later });
+  const att = await bp.attachPhotoToTyped(svc, { sys: 131, dia: 84, pulse: 70, takenAt: later.toISOString(), fileId: 'p1', fileName: 'x.jpg' }, { userId: 'U1', now: later });
   assert.equal(att.id, typed.id);
   assert.equal(att.fileId, 'p1');
-  assert.equal(await bp.attachPhotoToTyped(svc, { sys: 131, dia: 84, pulse: 70, takenAt: later.toISOString(), fileId: 'p2' }, { now: later }), null, 'already has a photo');
+  assert.equal(await bp.attachPhotoToTyped(svc, { sys: 131, dia: 84, pulse: 70, takenAt: later.toISOString(), fileId: 'p2' }, { userId: 'U1', now: later }), null, 'already has a photo');
 
   const muchLater = new Date(now.getTime() + 3 * 3_600_000);
   const reset = await bp.resetToCheck(svc, typed.id, { userId: 'U9', now: muchLater });
@@ -209,7 +209,7 @@ test('round 2: how people really type readings', () => {
   const p = (t) => parseBpText(t);
   const who = (t, opts = {}) => matchPerson(p(t).person, { people: ['แม่', 'ยายมะลิ', 'ของขวัญ'], sender: 'Nok', ...opts });
   // time words: longer forms first, and none of them becomes a name
-  for (const [t, when] of [['เมื่อคืนนี้ 140/90', 'lastnight'], ['เมื่อวานเย็น 140/90', 'yesterday'], ['เมื่อวานซืน 140/90', 'daybefore'], ['เมื่อเช้านี้ 130/80', ''], ['ตอนเย็น 130/80', ''], ['เย็น 130/80', ''], ['morning 128/82', ''], ['แม่ 140/90 หลังอาหาร', '']]) {
+  for (const [t, when] of [['เมื่อคืนนี้ 140/90', 'lastnight'], ['เมื่อวานเย็น 140/90', 'yesterdayevening'], ['เมื่อวานซืน 140/90', 'daybefore'], ['เมื่อเช้านี้ 130/80', 'morning'], ['ตอนเย็น 130/80', ''], ['เย็น 130/80', ''], ['morning 128/82', ''], ['แม่ 140/90 หลังอาหาร', '']]) {
     assert.equal(p(t).when, when, t);
     assert.notEqual(who(t), null, t);
   }
@@ -251,13 +251,50 @@ test('round 2: resends by person; a photo joins the reading typed for it', async
   const r = (await bp.addReading(svc, { sys: 131, dia: 84, userId: 'U1', person: 'แม่', source: 'text', takenAt: lastNight }, { now })).reading;
   const soon = new Date(now.getTime() + 60_000);
   const photo = { sys: 131, dia: 84, pulse: 70, takenAt: '2026-12-19T15:10:00.000Z' };
-  assert.equal(bp.typedMatch(await bp.listReadings(svc), photo, { now: soon })?.id, r.id, 'matched by when it was typed');
-  const att = await bp.attachPhotoToTyped(svc, { ...photo, fileId: 'p9' }, { now: soon });
+  assert.equal(bp.typedMatch(await bp.listReadings(svc), photo, { now: soon, userId: 'U1' })?.id, r.id, 'matched by when it was typed');
+  assert.equal(bp.typedMatch(await bp.listReadings(svc), photo, { now: soon, userId: 'U2', person: 'พ่อ' }), null, 'someone else\'s photo with the same numbers');
+  assert.equal(bp.typedMatch(await bp.listReadings(svc), photo, { now: soon, userId: 'U2', person: 'แม่' })?.id, r.id, 'the photo of the person it was typed for');
+  assert.equal(bp.typedMatch(await bp.listReadings(svc), { ...photo, takenAt: soon.toISOString() }, { now: soon, userId: 'U1' }), null, 'today\'s photo never joins last night\'s value');
+  const att = await bp.attachPhotoToTyped(svc, { ...photo, fileId: 'p9' }, { now: soon, userId: 'U1' });
   assert.deepEqual([att.id, att.fileId, att.pulse], [r.id, 'p9', 70], 'the photo fills in the pulse');
   // much later, by another member, with a different clock: a new reading
-  assert.equal(bp.typedMatch(await bp.listReadings(svc), { ...photo, takenAt: now.toISOString() }, { now: new Date(now.getTime() + 3_600_000) }), null);
+  assert.equal(bp.typedMatch(await bp.listReadings(svc), { ...photo, takenAt: now.toISOString() }, { now: new Date(now.getTime() + 3_600_000), userId: 'U1' }), null);
   // a photo a resend made unnecessary goes to the trash
   await bp.dropPhoto(svc, 'p10');
   assert.deepEqual(svc.drive.trashed, ['p10']);
   assert.equal((await bp.attachPhoto(svc, r.id, { fileId: 'p11' }, { now })), null, 'already has a photo');
+});
+
+test('round 3: names stay whole, questions are questions, time of day', () => {
+  const p = (t) => parseBpText(t);
+  const who = (t) => matchPerson(p(t).person, { people: ['แม่'], sender: 'Nok' });
+  assert.equal(who('ยายเย็น 130/80'), null, 'เย็น is a name, not "evening"');
+  assert.equal(who('พี่จา 130/80'), null, 'จา is a nickname, not a particle');
+  assert.equal(who('ยายวัดตอนเย็น 130/80'), 'ยาย');
+  assert.equal(who('แม่ผม 130/80'), 'แม่');
+  assert.equal(who('แม่ คร้าบ 130/80'), 'แม่');
+  assert.equal(p('Min 120/80').person, 'Min');
+  assert.equal(p('แม่ หลังกินยา 140/90').person, 'แม่');
+  assert.equal(p('ล่าสุด 128/82').person, '');
+  assert.equal(cleanName('น้องแนน'), 'น้องแนน', 'a real double letter stays');
+  assert.equal(cleanName('น้องมิวค่าา'), 'น้องมิว');
+  assert.equal(bpQuestion('ไหม 120/80'), false, 'ไหม is a nickname here');
+  assert.equal(bpQuestion('แม่ 128/82 ปกติดี'), false);
+  assert.equal(bpQuestion('140/90 ปกติไหมคะ'), true);
+  assert.equal(p('เมื่อวานเช้า 130/80').when, 'yesterdaymorning');
+  assert.equal(p('this morning 130/80').when, 'morning');
+});
+
+test('round 3: "not a monitor photo" gives the photo to the group archive', async () => {
+  const svc = makeSvc({ id: 'C' + '4'.repeat(32), type: 'group' });
+  const moved = [];
+  svc.health = { drive: svc.drive, store: svc.store };
+  svc.drive.adoptFile = async (id) => { moved.push(id); return { id, name: 'x_bp.jpg' }; };
+  const now = new Date('2026-12-20T01:30:00Z');
+  const c = (await bp.addReading(svc, { status: 'check', userId: 'U1', fileId: 'f7', source: 'photo' }, { now })).reading;
+  const ok = (await bp.addReading(svc, { sys: 120, dia: 80, userId: 'U1', source: 'text' }, { now })).reading;
+  assert.equal(await bp.releasePhoto(svc, ok.id), null, 'only a photo waiting for numbers');
+  const r = await bp.releasePhoto(svc, c.id);
+  assert.deepEqual([r.id, r.file.id, moved], [c.id, 'f7', ['f7']]);
+  assert.equal(await bp.getReading(svc, c.id), null);
 });
