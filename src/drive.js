@@ -129,12 +129,9 @@ export class DriveArchive {
     return decorate(data, this.todayKey(date));
   }
 
-  /**
-   * Upload into a named folder under the root (e.g. `<root>/บันทึกความดัน`),
-   * outside the day folders, so the gallery and library leave it alone.
-   */
-  async uploadToFolder({ name, mimeType, body, folder, date = new Date() }) {
-    const parentId = await this.findOrCreateFolder(folder, await this.rootFolder());
+  /** Upload straight into the root folder (used for a group's private health folder). */
+  async uploadToRoot({ name, mimeType, body, date = new Date() }) {
+    const parentId = await this.rootFolder();
     const { data } = await this.drive.files.create({
       requestBody: { name, parents: [parentId] },
       media: { mimeType: mimeType || 'application/octet-stream', body },
@@ -340,6 +337,12 @@ export class DriveArchive {
     const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
     if (!resp.ok) return null;
     return { body: Buffer.from(await resp.arrayBuffer()), contentType: resp.headers.get('content-type') || 'image/jpeg' };
+  }
+
+  /** Move a file to the Drive trash (it can be restored there for 30 days). */
+  async trash(fileId) {
+    await this.drive.files.update({ fileId, requestBody: { trashed: true } });
+    this._allFiles = null;
   }
 
   /** Rename a file, keeping its extension when the new label has none. */

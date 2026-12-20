@@ -39,14 +39,14 @@ import { Prefs } from './prefs.js';
 import { registerAppRoutes } from './appApi.js';
 import { registerWebApp } from './webApp.js';
 import { verifyLineIdToken } from './appAuth.js';
-import { formatTime, formatDay, zoned } from '../web/shared/dates.js';
+import { formatTime, formatDay, zoned, zonedToUtc } from '../web/shared/dates.js';
 import { formatMoney, formatPrice } from '../web/shared/money.js';
 import * as subs from './subscriptionService.js';
 import { monthlyTotals } from './subscriptions.js';
 import { parseKnownFormats, fingerprint as chargeFingerprint } from './chargeParse.js';
 import { registerMoneyHook, hookToken, newNonce } from './moneyHook.js';
 import * as bp from './bpService.js';
-import { parseBpText, trend as bpTrend } from '../web/shared/bp.js';
+import { parseBpText, trend as bpTrend, knownPerson as bpKnownPerson } from '../web/shared/bp.js';
 
 requireConfig();
 
@@ -563,7 +563,7 @@ async function handleEventIn(event) {
           // A blood-pressure group logs "128/82 72" without @JaiJa; other chatter stays quiet.
           const typed = tenant.bpLog ? parseBpText(message.text) : null;
           if (!typed?.strict) return;
-          await handleBpText(typed, ctx);
+          if (!(await handleBpText(typed, ctx, { mentioned: false }))) return; // "บ้านเลขที่ 99/45": not a reading
           break;
         }
         await handleText(stripMention(message), ctx);
@@ -738,7 +738,7 @@ async function handleText(text, ctx) {
   if (ctx.tenant?.bpLog && ctx.chatType !== 'user') {
     const typed = parseBpText(trimmed);
     if (typed) {
-      await handleBpText(typed, ctx);
+      await handleBpText(typed, ctx, { mentioned: true });
       return;
     }
   }
@@ -1081,23 +1081,31 @@ async function handlePostback(event, ctx) {
       await connectBankCard(ctx);
       return;
     case 'bp_del': {
+      // "Wrong": a photo reading keeps its photo and waits for the right numbers; a typed one goes.
+      if (!ctx.tenant?.bpLog || ctx.chatType === 'user') return void ctx.attachments.push(textMessage(L('b_bp_gone')));
+      const r = await bp.getReading(ctx.svc, id);
+      if (!r) return void ctx.attachments.push(textMessage(L('b_bp_gone')));
+      if (r.fileId) {
+        const c = await bp.resetToCheck(ctx.svc, id, { userId: ctx.userId, now: ctx.now });
+        ctx.attachments.push(bpCheckCard(c, { title: L('b_bp_resetTitle') }));
+        return;
+      }
       const removed = await bp.deleteReading(ctx.svc, id);
-      ctx.attachments.push(textMessage(removed ? L('b_bp_deleted', { value: removed.sys ? `${removed.sys}/${removed.dia}` : L('b_bp_checkTitle').replace(/^🩺\s*/, '') }) : L('b_bp_gone')));
+      ctx.attachments.push(textMessage(removed ? L('b_bp_deleted', { value: `${removed.sys}/${removed.dia}` }) : L('b_bp_gone')));
       return;
     }
     case 'bp_ok': {
       // "Yes, that's right" on the AI's guess for an unclear photo.
+      if (!ctx.tenant?.bpLog || ctx.chatType === 'user') return void ctx.attachments.push(textMessage(L('b_bp_gone')));
       const r = await bp.getReading(ctx.svc, id);
-      if (!r || r.status !== 'check' || !r.ai) return void ctx.attachments.push(textMessage(L('b_bp_gone')));
-      try {
-        const u = await bp.updateReading(ctx.svc, id, { sys: r.ai.sys, dia: r.ai.dia, pulse: r.ai.pulse || null }, { now: ctx.now });
-        ctx.attachments.push(bpReadingCard(u, { timeZone: tz, appUrl: bpAppUrl(ctx) }));
-      } catch {
-        ctx.attachments.push(textMessage(L('b_bp_checkBody')));
-      }
+      const guess = r?.status === 'check' ? bp.bpGuess(r.ai) : null;
+      if (!guess) return void ctx.attachments.push(textMessage(L('b_bp_gone')));
+      const u = await bp.updateReading(ctx.svc, id, guess, { now: ctx.now });
+      ctx.attachments.push(bpReadingCard(u, { timeZone: tz, appUrl: bpAppUrl(ctx), now: ctx.now }));
       return;
     }
     case 'bp_summary':
+      if (!ctx.tenant?.bpLog || ctx.chatType === 'user') return void ctx.attachments.push(textMessage(L('b_bp_groupOnly')));
       await bpSummary(ctx);
       return;
     case 'list_reminders':
@@ -1695,8 +1703,10 @@ function bpAppUrl(ctx) {
   return config.liffId ? liffUrl(`/bp?ctx=${encodeURIComponent(ctx.chatId)}`) : '';
 }
 
+/** Switching the log is the host's call: the photos go to the host's Drive and to the AI. */
 async function setBpLog(ctx, on) {
   if (ctx.chatType === 'user' || ctx.tenant?.type !== 'group') return void ctx.attachments.push(textMessage(L('b_bp_groupOnly')));
+  if (ctx.tenant.hostUserId !== ctx.userId) return void ctx.attachments.push(textMessage(L('b_bp_hostOnly')));
   if (on && ctx.tenant.bpLog) return void ctx.attachments.push(textMessage(L('b_bp_already')));
   const t = await tenants.patch(ctx.chatId, { bpLog: on });
   if (!t) return void ctx.attachments.push(textMessage(L('b_error')));
@@ -1707,7 +1717,7 @@ async function setBpLog(ctx, on) {
 async function bpSummary(ctx) {
   const list = await bp.listReadings(ctx.svc);
   const latest = list.find((r) => r.status === 'ok') || null;
-  ctx.attachments.push(bpSummaryCard(latest, bpTrend(list, { now: ctx.now, days: 7 }), { timeZone: tz, appUrl: bpAppUrl(ctx) }));
+  ctx.attachments.push(bpSummaryCard(latest, bpTrend(list, { now: ctx.now, days: 7 }), { timeZone: tz, appUrl: bpAppUrl(ctx), now: ctx.now }));
 }
 
 const memberNames = new Map(); // `${chatId}|${userId}` -> { name, at }
@@ -1727,62 +1737,106 @@ async function senderName(ctx) {
   return name;
 }
 
-/** "128/82 72" typed in a blood-pressure group: fills the sender's unclear photo, or a new reading. */
-async function handleBpText(typed, ctx) {
-  const pending = typed.person ? null : await bp.pendingCheck(ctx.svc, ctx.userId, { now: ctx.now });
-  if (pending) {
-    const u = await bp.updateReading(ctx.svc, pending.id, { sys: typed.sys, dia: typed.dia, pulse: typed.pulse }, { now: ctx.now });
-    ctx.attachments.push(bpReadingCard(u, { title: L('b_bp_filledTitle'), timeZone: tz, appUrl: bpAppUrl(ctx) }));
-    return;
+/** "เมื่อวาน" / "เมื่อคืน" move the reading's time; otherwise it is now. */
+function bpTakenAt(when, now) {
+  if (when === 'yesterday') return new Date(now.getTime() - 86_400_000).toISOString();
+  if (when === 'lastnight') {
+    const z = zoned(now, tz);
+    const y = new Date(Date.parse(`${z.key}T12:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+    return zonedToUtc(y, '21:00', tz);
   }
-  const r = await bp.addReading(ctx.svc, {
-    sys: typed.sys, dia: typed.dia, pulse: typed.pulse, person: typed.person || await senderName(ctx),
-    userId: ctx.userId, source: 'text', takenAt: ctx.now.toISOString(),
-  }, { now: ctx.now });
-  if (r.duplicate) return void ctx.attachments.push(textMessage(L('b_bp_dup', { sys: r.duplicate.sys, dia: r.duplicate.dia })));
-  ctx.attachments.push(bpReadingCard(r.reading, { timeZone: tz, appUrl: bpAppUrl(ctx) }));
+  return now.toISOString();
 }
 
 /**
- * A photo in a blood-pressure group. The AI reads it first: a monitor photo
- * goes to the "บันทึกความดัน" folder with its reading; anything else is
- * archived like any other photo. Without the AI (no key, quota spent) the
- * photo is kept as a monitor photo waiting for typed numbers.
+ * Typed values in a blood-pressure group. They first fill the sender's photo
+ * that is waiting for numbers. Without @JaiJa, a name in front must be one
+ * the group already logs for (or a family word, or the sender), so "บ้านเลขที่
+ * 99/45" is not logged. Returns true when the message was taken as a reading.
+ */
+async function handleBpText(typed, ctx, { mentioned }) {
+  const sender = await senderName(ctx);
+  const known = bpKnownPerson(typed.person, { people: await bp.people(ctx.svc), sender });
+  if (!mentioned && !known) return false;
+  const pending = await bp.pendingCheck(ctx.svc, ctx.userId, { now: ctx.now });
+  if (pending) {
+    const patch = { sys: typed.sys, dia: typed.dia, pulse: typed.pulse };
+    if (typed.person && known) patch.person = typed.person;
+    const u = await bp.updateReading(ctx.svc, pending.id, patch, { now: ctx.now });
+    ctx.attachments.push(bpReadingCard(u, { title: L('b_bp_filledTitle'), timeZone: tz, appUrl: bpAppUrl(ctx), now: ctx.now }));
+    return true;
+  }
+  const r = await bp.addReading(ctx.svc, {
+    sys: typed.sys, dia: typed.dia, pulse: typed.pulse, person: typed.person || sender,
+    userId: ctx.userId, source: 'text', takenAt: bpTakenAt(typed.when, ctx.now),
+  }, { now: ctx.now });
+  if (r.duplicate) ctx.attachments.push(textMessage(L('b_bp_dup', { sys: r.duplicate.sys, dia: r.duplicate.dia })));
+  else ctx.attachments.push(bpReadingCard(r.reading, { timeZone: tz, appUrl: bpAppUrl(ctx), now: ctx.now }));
+  return true;
+}
+
+/**
+ * A photo in a blood-pressure group. The AI reads it first (unless the
+ * operator turned photo reading off with AUTO_SCAN=off): a monitor photo goes
+ * to the group's private health folder with its reading; a memory / average
+ * screen is not logged; anything else is archived like any other photo.
+ * Without the AI the photo is kept as a monitor photo waiting for numbers.
  */
 async function handleBpPhoto(message, ctx) {
   const { body, mimeType } = await messageContent(message);
   const buffer = await readAll(body);
   const base = (mimeType || '').split(';')[0].trim().toLowerCase();
   let read = null;
-  let noAi = !provider;
-  if (provider && isScannable(base, buffer.length)) {
+  let noAi = !provider || config.autoScan === 'off';
+  if (!noAi && isScannable(base, buffer.length)) {
     try {
       read = await inAiTurn(ctx, () => bp.readBpPhoto(provider, { mimeType: base, base64: buffer.toString('base64') }, { sentAt: ctx.now, timeZone: tz }));
     } catch (err) {
-      console.error('bp photo read failed', describeError(err));
+      // Never log the model's text: it may hold the reading.
+      console.error('bp photo read failed', err?.status || err?.code || err?.name || 'error');
+      if (isQuotaError(err)) ctx.aiLimited = true;
       noAi = true;
     }
   }
   if (read?.kind === 'not_bp') {
+    // An ordinary photo: archived and handled like in any group.
     const name = buildFileName(message, mimeType, ctx.now, ctx);
     const saved = await ctx.svc.drive.uploadStream({ name, mimeType, body: Readable.from(buffer), date: ctx.now });
+    await ctx.svc.store.setUserState(ctx.userId, { lastFile: saved });
     ctx.attachments.push(fileCard(withThumb(saved, ctx, { mimeType }), { title: L('b_savedGroupCard') }));
+    if (isScannable(base, buffer.length) && brainFor(ctx.tenant)) {
+      if (config.autoScan === 'always') {
+        const scan = await readMedia(buffer, mimeType, saved, ctx);
+        if (scan?.reg) ctx.attachments.push(textMessage(scanIntro(scan.reg)), await oppCardFor(scan.reg, ctx));
+      } else if (config.autoScan === 'ask') {
+        ctx.attachments.push(scanOfferCard(saved.id));
+      }
+    }
+    if (ctx.aiLimited) ctx.attachments.push(textMessage(L('b_aiLimitedFile')));
     return;
   }
+  if (read?.kind === 'stored') return void ctx.attachments.push(textMessage(L('b_bp_stored')));
   const fields = read?.fields || { status: 'check', takenAt: ctx.now.toISOString() };
-  // A resend of a photo already logged: nothing new to keep.
-  if (fields.status === 'ok') {
-    const dup = (await bp.listReadings(ctx.svc)).find((x) => x.status === 'ok' && x.sys === fields.sys && x.dia === fields.dia
-      && (x.pulse || null) === (fields.pulse || null) && Math.abs(Date.parse(x.takenAt) - Date.parse(fields.takenAt)) <= 20 * 60_000);
-    if (dup) return void ctx.attachments.push(textMessage(L('b_bp_dup', { sys: dup.sys, dia: dup.dia })));
-  }
   const name = `${ctx.svc.drive.todayKey(ctx.now)}_${ctx.svc.drive.timeKey(ctx.now)}_bp${extensionFor(mimeType, 'image')}`;
-  const saved = await ctx.svc.drive.uploadToFolder({ name, mimeType, body: Readable.from(buffer), folder: bp.BP_FOLDER, date: ctx.now });
-  const r = await bp.addReading(ctx.svc, {
-    ...fields, person: await senderName(ctx), userId: ctx.userId, fileId: saved.id, fileName: saved.name, source: 'photo',
-  }, { now: ctx.now });
+  const person = await senderName(ctx);
+  if (fields.status === 'ok') {
+    const list = await bp.listReadings(ctx.svc);
+    // The same screen sent again: nothing new to keep.
+    const resend = bp.findResend(list, { ...fields, person, userId: ctx.userId, source: 'photo', createdAt: ctx.now.toISOString() });
+    if (resend?.fileId) return void ctx.attachments.push(textMessage(L('b_bp_dup', { sys: resend.sys, dia: resend.dia })));
+  }
+  const saved = await bp.savePhoto(ctx.svc, { name, mimeType, body: Readable.from(buffer), date: ctx.now });
+  await ctx.svc.store.setUserState(ctx.userId, { lastFile: saved });
+  if (fields.status === 'ok') {
+    // The numbers were typed a moment ago: this photo belongs to that reading.
+    const attached = await bp.attachPhotoToTyped(ctx.svc, { ...fields, fileId: saved.id, fileName: saved.name }, { userId: ctx.userId, now: ctx.now });
+    if (attached) return void ctx.attachments.push(bpReadingCard(attached, { title: L('b_bp_photoAdded'), timeZone: tz, appUrl: bpAppUrl(ctx), now: ctx.now }));
+  }
+  const r = await bp.addReading(ctx.svc, { ...fields, person, userId: ctx.userId, fileId: saved.id, fileName: saved.name, source: 'photo' }, { now: ctx.now });
   if (r.duplicate) return void ctx.attachments.push(textMessage(L('b_bp_dup', { sys: r.duplicate.sys, dia: r.duplicate.dia })));
-  ctx.attachments.push(r.reading.status === 'ok' ? bpReadingCard(r.reading, { timeZone: tz, appUrl: bpAppUrl(ctx) }) : bpCheckCard(r.reading, { noAi }));
+  ctx.attachments.push(r.reading.status === 'ok'
+    ? bpReadingCard(r.reading, { timeZone: tz, appUrl: bpAppUrl(ctx), now: ctx.now })
+    : bpCheckCard(r.reading, { noAi }));
 }
 
 function describeError(err) {

@@ -4,10 +4,10 @@
 //   #/bp/<id|new>?ctx=<group> one reading: its photo, numbers, time, whose; edit or delete
 // Only the group's members get the data (the server checks with LINE).
 
-import { h, clear, glyph, uid } from '../dom.js';
+import { h, clear, glyph, uid, srOnly } from '../dom.js';
 import { api, ApiError } from '../api.js';
 import { formatDay, formatTime, zoned, addDays, isDayKey, validTime } from '../../../shared/dates.js';
-import { bpLevel, pulseLevel, summarize, dailySeries, trend, validReading, usable } from '../../../shared/bp.js';
+import { bpLevel, pulseLevel, summarize, dailySeries, trend, validReading, usable, isRecent, homeAverageHigh } from '../../../shared/bp.js';
 import { topBar, loader, emptyState, banner } from '../ui.js';
 import { timeChart, yRange, COLORS } from '../bpChart.js';
 
@@ -45,6 +45,46 @@ function tabs(app, ctx, on, who) {
     h('button', { role: 'tab', type: 'button', class: on === 'chart' ? 'on' : '', 'aria-selected': String(on === 'chart'), onclick: () => app.go(`bp/chart${q(ctx, w)}`) }, h('span', null, T('bpChartTab'))));
 }
 
+/**
+ * Photos are fetched with the session (the server checks the person is still
+ * in the group) into in-memory URLs, loaded when they scroll into view and
+ * released when the screen closes. There is no public link to a photo.
+ */
+function photoLoader(ctx) {
+  const urls = [];
+  let dead = false;
+  const io = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
+    for (const e of entries) if (e.isIntersecting) { io.unobserve(e.target); fetchInto(e.target); }
+  }, { rootMargin: '200px' }) : null;
+  function fetchInto(img) {
+    api.blob(`/bp/${encodeURIComponent(img.dataset.id)}/photo`, { query: { ctx, size: img.dataset.size } })
+      .then((b) => { if (dead) return; const u = URL.createObjectURL(b); urls.push(u); img.src = u; })
+      .catch(() => { img.classList.add('nophoto'); });
+  }
+  return {
+    img(r, size, attrs) {
+      const img = h('img', { ...attrs, 'data-id': r.id, 'data-size': size, src: 'data:image/gif;base64,R0lGODlhAQABAAAAACw=' });
+      if (io) io.observe(img); else fetchInto(img);
+      return img;
+    },
+    /** The full-size photo, opened in a new tab from memory. */
+    async open(r) {
+      const b = await api.blob(`/bp/${encodeURIComponent(r.id)}/photo`, { query: { ctx, size: 'l' } });
+      const u = URL.createObjectURL(b);
+      urls.push(u);
+      window.open(u, '_blank', 'noopener');
+    },
+    destroy() { dead = true; io?.disconnect(); for (const u of urls) URL.revokeObjectURL(u); },
+  };
+}
+
+/** After a filter repaint, put keyboard focus back on the chosen chip of the same group. */
+function keepChipFocus(root, paint) {
+  const group = document.activeElement?.closest?.('[role=radiogroup]')?.getAttribute('aria-label');
+  paint();
+  if (group) root.querySelector(`[role=radiogroup][aria-label="${CSS.escape(group)}"] [aria-checked="true"]`)?.focus();
+}
+
 function personChips(app, people, who, onPick) {
   const T = app.T;
   if (people.length < 2) return null;
@@ -67,15 +107,17 @@ export function renderBp(app, route) {
   if (g.name) el.append(h('p', { class: 'sm muted', style: { marginTop: '-8px' } }, g.name));
   let who = route.query.get('who') || '';
   let shownDays = 14;
+  const photos = photoLoader(g.id);
   const tabSlot = h('div');
   el.append(tabSlot);
+  // One stable host for the list, so filter repaints always land on the page.
+  const listHost = h('div');
   const l = loader(app, {
     fetch: (signal) => api.get('/bp', { query: { ctx: g.id }, signal }),
-    render: (data) => body(data),
+    render: (data) => { clear(listHost); listHost.append(body(data)); return listHost; },
   });
   el.append(l.el);
-  const runLoad = () => l.run();
-  runLoad();
+  l.run();
   const paintTabs = () => { clear(tabSlot); tabSlot.append(tabs(app, g.id, 'log', who)); };
   paintTabs();
   const fab = h('a', { class: 'btn pri fab', href: `#/bp/new${q(g.id)}` }, glyph('plus', { size: 20 }), T('bpAdd'));
@@ -84,7 +126,12 @@ export function renderBp(app, route) {
   function body(data) {
     const wrap = h('div', { class: 'stack', style: { gap: '14px' } });
     const list = who ? data.readings.filter((r) => r.person === who) : data.readings;
-    const chips = personChips(app, data.people, who, (p) => { who = p; app.setQuery({ who: p || null }); paintTabs(); clear(wrap); wrap.append(...body(data).childNodes); });
+    const chips = personChips(app, data.people, who, (p) => {
+      who = p;
+      app.setQuery({ who: p || null });
+      paintTabs();
+      keepChipFocus(listHost, () => { clear(listHost); listHost.append(body(data)); });
+    });
     if (chips) wrap.append(chips);
     if (!data.readings.length) {
       wrap.append(emptyState({ title: T('bpEmptyH'), ex: T('bpEmptyB') }));
@@ -94,7 +141,7 @@ export function renderBp(app, route) {
     const checks = list.filter((r) => r.status === 'check');
     const ok = list.filter((r) => r.status === 'ok');
     const latest = ok[0];
-    if (latest) wrap.append(latestCard(latest));
+    if (latest) wrap.append(latestCard(latest, new Date(Date.parse(data.now))));
     if (checks.length) {
       wrap.append(h('section', { class: 'card', style: { boxShadow: 'inset 5px 0 0 var(--soon), 0 3px 0 var(--ink)' } },
         h('h2', { style: { fontSize: '17px' } }, T('bpCheckH')), h('p', { class: 'sm' }, T('bpCheckB')),
@@ -126,7 +173,7 @@ export function renderBp(app, route) {
     return wrap;
   }
 
-  function latestCard(r) {
+  function latestCard(r, now) {
     const level = bpLevel(r.sys, r.dia);
     const z = zoned(r.takenAt, app.tz);
     return h('a', { class: 'card bplatest', href: `#/bp/${encodeURIComponent(r.id)}${q(g.id)}`, style: { textDecoration: 'none', color: 'inherit' } },
@@ -137,8 +184,11 @@ export function renderBp(app, route) {
           r.pulse ? h('p', { class: 'sm' }, `${T('bpPulse')} ${r.pulse} ${T('bpPerMin')}`) : null,
           h('p', { class: 'xs muted' }, [r.person, `${formatDay(z.key, app.lang, 'dm')} ${formatTime(z.hm, app.lang)}`].filter(Boolean).join(' · ')),
           r.irregular ? h('p', { class: 'sm', style: { color: 'var(--urgent)' } }, `⚠ ${T('b_bp_irregular')}`) : null),
-        r.thumb ? h('img', { class: 'bpthumb', src: r.thumb, alt: T('bpPhoto'), width: 72, height: 72, loading: 'lazy' }) : null),
-      level === 'veryhigh' ? h('p', { class: 'sm', style: { color: 'var(--urgent)', fontWeight: '600' } }, T('b_bp_veryHighNote')) : null);
+        r.hasPhoto ? photos.img(r, 's', { class: 'bpthumb', alt: T('bpPhoto'), width: 72, height: 72 }) : null),
+      // Urgent advice only for a reading from the last few hours.
+      level === 'veryhigh' ? (isRecent(r, now)
+        ? h('p', { class: 'sm', style: { color: 'var(--urgent)', fontWeight: '600' } }, T('b_bp_veryHighNote'))
+        : h('p', { class: 'sm' }, T('b_bp_veryHighOld'))) : null);
   }
 
   function row(r) {
@@ -148,17 +198,18 @@ export function renderBp(app, route) {
     return h('a', { class: `bprow${r.status === 'check' ? ' check' : ''}`, href: `#/bp/${encodeURIComponent(r.id)}${q(g.id)}` },
       h('b', { class: 'tm' }, formatTime(z.hm, app.lang).replace(' น.', '')),
       h('div', { class: 'stack', style: { gap: '0' } },
-        h('span', { class: 'row', style: { gap: '8px' } }, h('b', { class: `bpv sm lv-${level}` }, valueText(r)), levelPill(T, level), r.irregular ? h('span', { class: 'tag u' }, '⚠') : null),
+        h('span', { class: 'row', style: { gap: '8px' } }, h('b', { class: `bpv sm lv-${level}` }, valueText(r)), levelPill(T, level),
+          r.irregular ? h('span', { class: 'tag u', title: T('b_bp_irregular') }, h('span', { 'aria-hidden': 'true' }, '⚠'), srOnly(T('b_bp_irregular'))) : null),
         h('span', { class: 'xs muted' }, [
           r.status === 'check' ? (r.guess ? T('bpGuess', { v: `${r.guess.sys}/${r.guess.dia}` }) : T('bpCheckRow')) : '',
           r.pulse ? `${T('bpPulse')} ${r.pulse}${pl && pl !== 'normal' ? ` (${T(`b_bp_pulse_${pl}`)})` : ''}` : '',
           r.person,
           r.status === 'check' ? formatDay(z.key, app.lang, 'dm') : '',
         ].filter(Boolean).join(' · '))),
-      r.thumb ? h('img', { class: 'bpthumb sm', src: r.thumb, alt: '', width: 44, height: 44, loading: 'lazy' }) : h('span'));
+      r.hasPhoto ? photos.img(r, 's', { class: 'bpthumb sm', alt: '', width: 44, height: 44 }) : h('span'));
   }
 
-  return { el, fab, destroy: () => l.destroy() };
+  return { el, fab, destroy: () => { l.destroy(); photos.destroy(); } };
 }
 
 // -------------------------------------------------------------- dashboard
@@ -188,11 +239,11 @@ export function renderBpChart(app, route) {
 
   function paint() {
     clear(slot);
-    const chips = personChips(app, data.people, who, (p) => { who = p; app.setQuery({ who: p || null }); paintTabs(); paint(); });
+    const chips = personChips(app, data.people, who, (p) => { who = p; app.setQuery({ who: p || null }); paintTabs(); keepChipFocus(slot, paint); });
     if (chips) slot.append(chips);
     const rangeChips = h('div', { class: 'chips', role: 'radiogroup', 'aria-label': T('bpRangeLabel') });
     for (const [k, label] of RANGES) {
-      rangeChips.append(h('button', { type: 'button', class: 'chip', role: 'radio', 'aria-checked': String(range === k), onclick: () => { range = k; app.setQuery({ range: k === '30' ? null : k }); paint(); } }, T(label)));
+      rangeChips.append(h('button', { type: 'button', class: 'chip', role: 'radio', 'aria-checked': String(range === k), onclick: () => { range = k; app.setQuery({ range: k === '30' ? null : k }); keepChipFocus(slot, paint); } }, T(label)));
     }
     slot.append(rangeChips);
 
@@ -208,12 +259,14 @@ export function renderBpChart(app, route) {
     const tr = days ? trend(mine, { now, days }) : null;
 
     // Tiles: average, pulse, count, highest / lowest, change.
-    const avgLevel = bpLevel(sum.sys, sum.dia);
+    // A home average is judged against 135/85, not the single-reading bands.
+    const homeHigh = homeAverageHigh(sum);
+    const avgLevel = homeHigh ? 'high' : bpLevel(sum.sys, sum.dia);
     const tile = (label, value, sub, cls = '') => h('div', { class: `st ${cls}` }, h('span', null, label), h('b', null, value), sub ? h('span', { class: 'xs' }, sub) : null);
     const when = (x) => (x ? formatDay(zoned(x.takenAt, app.tz).key, lang, 'dm') : '');
     const change = !tr ? '' : tr.dSys === null ? T('bpNoPrev') : tr.dSys >= 3 ? T('bpUp', { d: tr.dSys }) : tr.dSys <= -3 ? T('bpDown', { d: -tr.dSys }) : T('bpSame');
     slot.append(h('div', { class: 'stats' },
-      tile(T('bpAvg'), `${sum.sys}/${sum.dia}`, avgLevel ? T(`b_bp_level_${avgLevel}`) : '', `lv-${avgLevel}`),
+      tile(T('bpAvg'), `${sum.sys}/${sum.dia}`, homeHigh ? T('bpHomeHigh') : avgLevel ? T(`b_bp_level_${avgLevel}`) : '', `lv-${avgLevel}`),
       tile(T('bpAvgPulse'), sum.pulse ? String(sum.pulse) : T('bpNone'), T('bpPerMin')),
       tile(T('bpHighest'), sum.highest ? `${sum.highest.sys}/${sum.highest.dia}` : T('bpNone'), when(sum.highest)),
       tile(T('bpLowest'), sum.lowest ? `${sum.lowest.sys}/${sum.lowest.dia}` : T('bpNone'), when(sum.lowest)),
@@ -284,10 +337,11 @@ export function renderBpReading(app, route) {
   const id = route.parts[0] !== 'new' ? route.parts[0] : null;
   const el = h('div', { class: 'stack', style: { gap: '14px' } });
   const form = { sys: '', dia: '', pulse: '', date: app.today(), time: zoned(app.now(), app.tz).hm, person: '', note: '', irregular: false, dirty: false, item: null };
-  app.setGuard(() => form.dirty);
+  const photos = photoLoader(g.id);
+  app.setGuard(() => form.dirty, { body: T('leaveBodyPlain') });
   const back = async () => {
     if (form.dirty) {
-      const ok = await app.confirm({ title: T('leaveTitle'), body: T('leaveBody'), no: T('leaveNo'), yes: T('leaveYes'), danger: true });
+      const ok = await app.confirm({ title: T('leaveTitle'), body: T('leaveBodyPlain'), no: T('leaveNo'), yes: T('leaveYes'), danger: true });
       if (!ok) return;
     }
     app.setGuard(null);
@@ -297,7 +351,7 @@ export function renderBpReading(app, route) {
   if (!g.id) { el.append(pickGroup(app, g.groups, 'bp')); return { el }; }
   const slot = h('div', { class: 'stack', style: { gap: '14px' } });
   el.append(slot);
-  if (!id) { slot.append(editor()); return { el }; }
+  if (!id) { slot.append(editor()); return { el, destroy: () => photos.destroy() }; }
   const l = loader(app, {
     fetch: async (signal) => {
       const d = await api.get('/bp', { query: { ctx: g.id }, signal });
@@ -317,17 +371,18 @@ export function renderBpReading(app, route) {
   });
   slot.append(l.el);
   l.run();
-  return { el, destroy: () => l.destroy() };
+  return { el, destroy: () => { l.destroy(); photos.destroy(); } };
 
   function editor() {
     const wrap = h('div', { class: 'stack', style: { gap: '14px' } });
     const r = form.item;
     if (r?.status === 'check') wrap.append(banner('warn', { iconSrc: '/app/img/alert.svg', title: T('bpCheckRow'), body: r.guess ? T('bpGuess', { v: `${r.guess.sys}/${r.guess.dia}${r.guess.pulse ? ` ${r.guess.pulse}` : ''}` }) : T('bpCheckB') }));
-    if (r?.photo) {
+    if (r?.hasPhoto) {
+      const open = h('button', { class: 'btn sm', type: 'button' }, T('bpOpenPhoto'));
+      open.addEventListener('click', () => photos.open(r).catch(() => app.toast(T('tOpFail'))));
       wrap.append(h('figure', { class: 'card', style: { margin: 0 } },
-        h('img', { class: 'hero', src: r.photo, alt: T('bpPhoto'), loading: 'lazy' }),
-        h('figcaption', { class: 'xs muted' }, [T(`bpFrom_${r.source}`), r.displayTime ? T('bpMonitorClock', { t: r.displayTime.replace('T', ' ') }) : ''].filter(Boolean).join(' · '),
-          ' ', h('a', { href: r.photo, target: '_blank', rel: 'noopener' }, T('bpOpenPhoto')))));
+        photos.img(r, 'l', { class: 'hero', alt: T('bpPhoto') }),
+        h('figcaption', { class: 'row xs muted' }, h('span', { class: 'grow' }, [T(`bpFrom_${r.source}`), r.displayTime ? T('bpMonitorClock', { t: r.displayTime.replace('T', ' ') }) : ''].filter(Boolean).join(' · ')), open)));
     } else if (r) {
       wrap.append(h('p', { class: 'xs muted' }, `${T(`bpFrom_${r.source}`)} · ${T('bpNoPhoto')}`));
     }

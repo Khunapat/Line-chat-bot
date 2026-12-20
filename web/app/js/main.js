@@ -48,7 +48,8 @@ const app = {
     const s = q.toString();
     history.replaceState(null, '', `#${base}${s ? `?${s}` : ''}`);
   },
-  setGuard(fn) { this.guard = fn; },
+  /** A "leave without saving?" check; `body` replaces the dialog's default text. */
+  setGuard(fn, { body } = {}) { this.guard = fn; this.guardBody = fn ? body || '' : ''; },
   toast,
   confirm,
   sheet,
@@ -249,7 +250,7 @@ window.addEventListener('beforeunload', (e) => {
 
 function leaveDialog() {
   const T = app.T;
-  return confirm({ title: T('leaveTitle'), body: T('leaveBody'), no: T('leaveNo'), yes: T('leaveYes'), danger: true });
+  return confirm({ title: T('leaveTitle'), body: app.guardBody || T('leaveBody'), no: T('leaveNo'), yes: T('leaveYes'), danger: true });
 }
 
 const VIEWS = {

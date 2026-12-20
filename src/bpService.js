@@ -1,64 +1,81 @@
 /**
  * Blood-pressure log for a group chat that has it switched on ("@JaiJa เปิด
- * บันทึกความดัน"). Photos of the monitor go to their own Drive folder
- * (`<group folder>/บันทึกความดัน/`), the numbers are read by the AI, and each
- * reading is kept in the group's `_data/bp.json`:
+ * บันทึกความดัน", host only). Photos of the monitor are read by the AI and
+ * each reading is kept as:
  *
  *   { id, sys, dia, pulse, irregular, takenAt, displayTime, person, userId,
  *     fileId, fileName, source: 'photo' | 'text' | 'app', status: 'ok' | 'check',
- *     note, createdAt, updatedAt }
+ *     ai?, checkSince?, note, createdAt, updatedAt }
  *
- * `status: 'check'` is a photo the AI could not read with confidence: the
- * numbers are empty until someone types them in chat or fixes them in the app.
- * Only the group's members see any of it (checked by the app API).
+ * `status: 'check'` is a photo without trusted numbers: it waits until
+ * someone types them in chat, confirms the AI's guess, or fixes it in the app.
+ *
+ * Health data lives apart from the group's archive: the host's
+ * `LineArchive/บันทึกความดัน/<group>/` folder (photos) and its `_data/bp.json`
+ * (readings). The group folder can be shared by link ("แชร์ลิงก์โฟลเดอร์");
+ * this one never is. Tenants.services provides it as `svc.health`; tests that
+ * pass a plain svc use that svc directly.
  */
 import { shortId } from './store.js';
-import { validReading } from '../web/shared/bp.js';
+import { validReading, bpGuess } from '../web/shared/bp.js';
 import { zoned, zonedToUtc, isDayKey, validTime } from '../web/shared/dates.js';
 
 const DOC = 'bp.json';
 export const BP_FOLDER = 'บันทึกความดัน';
 const MAX_READINGS = 5000;
-const DUP_WINDOW_MS = 20 * 60_000;
+const RESEND_MS = 2 * 60_000;
 const CHECK_WINDOW_MS = 60 * 60_000;
+
+/** Where a group's health data lives: its own Drive folder, not the shareable group folder. */
+export function healthOf(svc) {
+  return svc?.health || svc;
+}
 
 /** What the AI fills in for a photo. */
 export const BP_SCHEMA = {
   type: 'object',
   properties: {
-    is_bp_monitor: { type: 'boolean', description: 'true if the image shows the screen of a blood-pressure monitor with a measurement' },
+    is_bp_monitor: { type: 'boolean', description: 'true if the image shows the screen of a blood-pressure monitor' },
+    stored_or_average: { type: 'boolean', description: 'true if the screen shows a stored or averaged value (M, MEM, a memory number, AVG, average) or an error code (E, Err) instead of a new measurement' },
     readable: { type: 'boolean', description: 'true only if systolic and diastolic are clearly legible' },
     systolic: { type: 'integer', description: 'SYS / upper number in mmHg, 0 if not legible' },
     diastolic: { type: 'integer', description: 'DIA / lower number in mmHg, 0 if not legible' },
-    pulse: { type: 'integer', description: 'PULSE / PUL / heart rate per minute, 0 if not shown' },
-    irregular_heartbeat: { type: 'boolean', description: 'true if the irregular-heartbeat symbol or text is shown' },
+    pulse: { type: 'integer', description: 'PULSE / PUL per minute, 0 if not shown or not legible' },
+    irregular_heartbeat: { type: 'boolean', description: 'true only if the irregular-heartbeat mark (a heart with a wave or ~ inside, or the text IHB / IRR / Irregular / AFib) is shown; the plain or blinking heart next to the pulse does not count; false if unsure' },
     display_date: { type: 'string', description: 'date shown on the monitor as YYYY-MM-DD (Gregorian), or empty if none' },
     display_time: { type: 'string', description: 'time shown on the monitor as HH:MM (24 h), or empty if none' },
-    confidence: { type: 'number', description: '0 to 1: how sure you are of the three numbers' },
+    confidence: { type: 'number', description: '0 to 1: how sure you are of systolic and diastolic' },
   },
-  required: ['is_bp_monitor', 'readable', 'systolic', 'diastolic', 'pulse', 'irregular_heartbeat', 'display_date', 'display_time', 'confidence'],
+  required: ['is_bp_monitor', 'stored_or_average', 'readable', 'systolic', 'diastolic', 'pulse', 'irregular_heartbeat', 'display_date', 'display_time', 'confidence'],
   additionalProperties: false,
 };
 
 export function bpPrompt(todayIso) {
   return `You read photos of home blood-pressure monitors. Today is ${todayIso}.
-Copy the numbers exactly as the screen shows them: SYS (systolic, the top / largest number), DIA (diastolic, the middle number), PULSE (pulse per minute, often next to a heart symbol).
-Seven-segment digits are easy to misread (1/7, 3/8, 5/6, 0/8): if any of the three numbers is unclear, set readable=false and confidence below 0.6. Never guess a number.
+Copy the numbers exactly as the screen shows them: SYS (systolic, the top / largest number), DIA (diastolic, the middle number), PULSE (pulse per minute).
+Seven-segment digits are easy to misread (1/7, 3/8, 5/6, 0/8): if SYS or DIA is unclear, set readable=false and confidence below 0.6; if only the pulse is unclear, set pulse=0. Never guess a number.
+If the screen shows a stored or averaged value (M, MEM, a memory number, AVG, average) or an error code (E, Err) instead of a new measurement, set stored_or_average=true.
+irregular_heartbeat is true ONLY when the screen shows the monitor's irregular-heartbeat mark (a heart with a wave or ~ inside it, or the text IHB, IRR, Irregular or AFib). The plain or blinking heart next to the pulse is NOT that mark. If you are not sure, set false.
 Fill display_date / display_time only when the monitor shows them (convert to the Gregorian calendar). If the image is not a blood-pressure monitor screen, set is_bp_monitor=false and every number to 0.`;
 }
 
+export { bpGuess };
+
 /**
- * Turn the AI's answer into reading fields. Returns { kind: 'not_bp' } or
- * { kind: 'reading', fields } where fields.status is 'check' when the
- * numbers cannot be trusted. The time is the monitor's clock when it shows a
- * plausible one (within the last 36 hours), else when the photo was sent.
+ * Turn the AI's answer into reading fields:
+ *   { kind: 'not_bp' } | { kind: 'stored' } (a memory / average / error screen,
+ *   not a new measurement) | { kind: 'reading', fields }.
+ * fields.status is 'check' when the numbers cannot be trusted. The time is the
+ * monitor's clock when it shows a plausible one (within the last 36 hours),
+ * else when the photo was sent. A confident SYS/DIA with an unreadable pulse
+ * is kept, without the pulse.
  */
 export function readingFromAi(raw, { sentAt, timeZone }) {
   if (!raw || typeof raw !== 'object' || !raw.is_bp_monitor) return { kind: 'not_bp' };
-  const sys = Number(raw.systolic) || 0;
-  const dia = Number(raw.diastolic) || 0;
-  const pulse = Number(raw.pulse) || 0;
-  const ok = raw.readable !== false && Number(raw.confidence) >= 0.6 && validReading({ sys, dia, pulse: pulse || null });
+  if (raw.stored_or_average) return { kind: 'stored' };
+  const ai = { sys: Number(raw.systolic) || 0, dia: Number(raw.diastolic) || 0, pulse: Number(raw.pulse) || 0, confidence: Number(raw.confidence) || 0 };
+  const guess = bpGuess(ai);
+  const ok = raw.readable !== false && ai.confidence >= 0.6 && Boolean(guess);
   let takenAt = sentAt.toISOString();
   let displayTime = '';
   if (isDayKey(String(raw.display_date || '')) && validTime(String(raw.display_time || ''))) {
@@ -69,9 +86,10 @@ export function readingFromAi(raw, { sentAt, timeZone }) {
   return {
     kind: 'reading',
     fields: {
-      sys: ok ? sys : null, dia: ok ? dia : null, pulse: ok && pulse ? pulse : null,
-      irregular: Boolean(raw.irregular_heartbeat), takenAt, displayTime, status: ok ? 'ok' : 'check',
-      ai: { sys, dia, pulse, confidence: Number(raw.confidence) || 0 },
+      sys: ok ? guess.sys : null, dia: ok ? guess.dia : null, pulse: ok ? guess.pulse : null,
+      // The irregular mark is a guess too: only trusted on a reading the AI read clearly.
+      irregular: ok && Boolean(raw.irregular_heartbeat), takenAt, displayTime, status: ok ? 'ok' : 'check',
+      ai,
     },
   };
 }
@@ -86,16 +104,38 @@ export async function readBpPhoto(provider, { mimeType, base64 }, { sentAt = new
   return readingFromAi(raw, { sentAt, timeZone });
 }
 
+// ----------------------------------------------------------------- photos
+
+/** Keep a monitor photo in the group's health folder. */
+export async function savePhoto(svc, { name, mimeType, body, date }) {
+  return healthOf(svc).drive.uploadToRoot({ name, mimeType, body, date });
+}
+
+/** A thumbnail of a reading's photo (for the members-only app route). */
+export async function photoOf(svc, fileId, size) {
+  return healthOf(svc).drive.thumbnail(fileId, size);
+}
+
+async function trashPhoto(svc, fileId) {
+  if (!fileId) return;
+  try {
+    await healthOf(svc).drive.trash(fileId);
+  } catch (err) {
+    console.warn('trashing a bp photo failed', err?.code || err?.status || err?.name || 'error');
+  }
+}
+
 // ------------------------------------------------------------------- data
 
 const sortNewest = (list) => [...list].sort((a, b) => (a.takenAt < b.takenAt ? 1 : a.takenAt > b.takenAt ? -1 : 0));
+const store = (svc) => healthOf(svc).store;
 
 export async function listReadings(svc) {
-  return sortNewest(structuredClone(await svc.store.read(DOC, [])));
+  return sortNewest(structuredClone(await store(svc).read(DOC, [])));
 }
 
 export async function getReading(svc, id) {
-  const r = (await svc.store.read(DOC, [])).find((x) => x.id === id);
+  const r = (await store(svc).read(DOC, [])).find((x) => x.id === id);
   return r ? structuredClone(r) : null;
 }
 
@@ -103,10 +143,29 @@ function cleanPerson(p) {
   return String(p || '').replace(/\s+/g, ' ').trim().slice(0, 30);
 }
 
+const sameNumbers = (a, b) => a.sys === b.sys && a.dia === b.dia && (a.pulse || null) === (b.pulse || null);
+
 /**
- * Save a reading. A reading with the same numbers within 20 minutes of
- * another one is a resend: returns { duplicate: existing } instead.
+ * The saved reading a new one repeats, if any. What counts as a resend
+ * depends on where it came from, so a real second measurement a minute
+ * later is still logged:
+ *   photo: the same photo file, the same monitor clock with the same numbers,
+ *          or the same numbers from the same person within 2 minutes
+ *   text:  the same numbers from the same person within 2 minutes
+ *   app:   the same numbers, person and minute
  */
+export function findResend(list, e) {
+  return list.find((r) => {
+    if (r.status !== 'ok' || !sameNumbers(r, e)) return false;
+    if (e.source === 'app') return r.takenAt === e.takenAt && cleanPerson(r.person) === e.person;
+    if (e.fileId && r.fileId === e.fileId) return true;
+    if (e.displayTime && r.displayTime === e.displayTime) return true;
+    const near = Math.abs(Date.parse(r.createdAt || r.takenAt) - Date.parse(e.createdAt)) <= RESEND_MS;
+    return near && Boolean(e.userId) && r.userId === e.userId;
+  }) || null;
+}
+
+/** Save a reading. Returns { reading } or { duplicate } when it repeats one (see findResend). */
 export async function addReading(svc, fields, { now = new Date() } = {}) {
   const entry = {
     id: shortId(),
@@ -124,11 +183,9 @@ export async function addReading(svc, fields, { now = new Date() } = {}) {
     createdAt: now.toISOString(), updatedAt: now.toISOString(),
   };
   if (entry.status === 'ok' && !validReading(entry)) throw Object.assign(new Error('invalid reading'), { code: 'invalid' });
-  return svc.store.update(DOC, [], (list) => {
+  return store(svc).update(DOC, [], (list) => {
     if (entry.status === 'ok') {
-      const t = Date.parse(entry.takenAt);
-      const dup = list.find((r) => r.status === 'ok' && r.sys === entry.sys && r.dia === entry.dia && (r.pulse || null) === (entry.pulse || null)
-        && cleanPerson(r.person) === entry.person && Math.abs(Date.parse(r.takenAt) - t) <= DUP_WINDOW_MS);
+      const dup = findResend(list, entry);
       if (dup) return { duplicate: structuredClone(dup), reading: null };
     }
     list.push(entry);
@@ -138,11 +195,27 @@ export async function addReading(svc, fields, { now = new Date() } = {}) {
 }
 
 /**
+ * The typed reading a photo shows, if it has no photo yet: the same numbers
+ * from the same person within 20 minutes. The photo is then attached to it.
+ */
+export async function attachPhotoToTyped(svc, fields, { userId, now = new Date() } = {}) {
+  return store(svc).update(DOC, [], (list) => {
+    const t = Date.parse(fields.takenAt);
+    const r = list.find((x) => x.status === 'ok' && !x.fileId && x.userId === userId && sameNumbers(x, fields)
+      && Math.abs(Date.parse(x.takenAt) - t) <= 20 * 60_000);
+    if (!r) return null;
+    Object.assign(r, { fileId: fields.fileId, fileName: fields.fileName || '', displayTime: fields.displayTime || r.displayTime || '', updatedAt: now.toISOString() });
+    if (fields.irregular) r.irregular = true;
+    return structuredClone(r);
+  });
+}
+
+/**
  * Change a reading. Numbers must make a valid reading (a 'check' reading
  * becomes 'ok' once they do). Returns the updated reading or null.
  */
 export async function updateReading(svc, id, patch, { now = new Date() } = {}) {
-  return svc.store.update(DOC, [], (list) => {
+  return store(svc).update(DOC, [], (list) => {
     const r = list.find((x) => x.id === id);
     if (!r) return null;
     const next = { ...r };
@@ -163,16 +236,40 @@ export async function updateReading(svc, id, patch, { now = new Date() } = {}) {
   });
 }
 
-export async function deleteReading(svc, id) {
-  return svc.store.update(DOC, [], (list) => {
-    const i = list.findIndex((x) => x.id === id);
-    return i === -1 ? null : list.splice(i, 1)[0];
+/**
+ * "These numbers are wrong" on a photo reading: keep the photo, clear the
+ * numbers and wait for the right ones from the person who said so. The old
+ * numbers stay as the guess. Returns the reading, or null.
+ */
+export async function resetToCheck(svc, id, { userId, now = new Date() } = {}) {
+  return store(svc).update(DOC, [], (list) => {
+    const r = list.find((x) => x.id === id);
+    if (!r) return null;
+    if (r.status === 'ok' && r.sys) r.ai = { sys: r.sys, dia: r.dia, pulse: r.pulse || 0, confidence: 0 };
+    Object.assign(r, { sys: null, dia: null, pulse: null, irregular: false, status: 'check', userId: userId || r.userId, checkSince: now.toISOString(), updatedAt: now.toISOString() });
+    return structuredClone(r);
   });
 }
 
-/** The newest unreadable photo this person sent in the last hour, waiting for typed numbers. */
+/** Delete a reading; its photo goes to the Drive trash (recoverable there for 30 days). */
+export async function deleteReading(svc, id) {
+  const removed = await store(svc).update(DOC, [], (list) => {
+    const i = list.findIndex((x) => x.id === id);
+    return i === -1 ? null : list.splice(i, 1)[0];
+  });
+  if (removed?.fileId) await trashPhoto(svc, removed.fileId);
+  return removed;
+}
+
+/** The newest photo this person was asked to give numbers for in the last hour. */
 export async function pendingCheck(svc, userId, { now = new Date() } = {}) {
-  const list = await svc.store.read(DOC, []);
-  const mine = list.filter((r) => r.status === 'check' && r.userId === userId && now.getTime() - Date.parse(r.createdAt) <= CHECK_WINDOW_MS);
-  return mine.length ? structuredClone(sortNewest(mine)[0]) : null;
+  const list = await store(svc).read(DOC, []);
+  const since = (r) => Date.parse(r.checkSince || r.createdAt);
+  const mine = list.filter((r) => r.status === 'check' && r.userId === userId && now.getTime() - since(r) <= CHECK_WINDOW_MS);
+  return mine.length ? structuredClone(mine.sort((a, b) => since(b) - since(a))[0]) : null;
+}
+
+/** The names this group logs for (for the person filter and for unmentioned messages). */
+export async function people(svc) {
+  return [...new Set((await store(svc).read(DOC, [])).map((r) => r.person).filter(Boolean))];
 }

@@ -24,6 +24,7 @@
  *   GET/POST /api/app/money-hook          the person's forwarding link for bank e-mails / SMS
  *   GET/POST /api/app/bp?ctx=<group>      blood-pressure log of a group that has it on (members only)
  *   PATCH/DELETE /api/app/bp/:id?ctx=<group>
+ *   GET  /api/app/bp/:id/photo?ctx=<group>&size=s|l   the reading's photo (members only, not cached)
  *
  * Every data route needs `Authorization: Bearer <session>` issued by
  * /session after LINE verified the ID token. `ctx=me` (default) is the
@@ -46,7 +47,7 @@ import * as subs from './subscriptionService.js';
 import { chargeDatesBetween, monthlyTotals, CYCLES, STATUSES } from './subscriptions.js';
 import { hookToken, newNonce } from './moneyHook.js';
 import * as bp from './bpService.js';
-import { validReading } from '../web/shared/bp.js';
+import { validReading, bpGuess } from '../web/shared/bp.js';
 
 const GROUP_ID = /^[CR][0-9a-f]{32}$/;
 const MEMBER_TTL_MS = 10 * 60 * 1000;
@@ -933,9 +934,9 @@ export function registerAppRoutes(app, deps) {
       id: x.id, sys: x.sys ?? null, dia: x.dia ?? null, pulse: x.pulse ?? null, irregular: Boolean(x.irregular),
       takenAt: x.takenAt, displayTime: x.displayTime || '', person: x.person || '', source: x.source || 'text',
       status: x.status === 'check' ? 'check' : 'ok', note: x.note || '',
-      guess: x.status === 'check' && x.ai && x.ai.sys ? { sys: x.ai.sys, dia: x.ai.dia, pulse: x.ai.pulse || null } : null,
-      thumb: x.fileId ? thumbUrlFor(req, tenant.id, x.fileId, 400) : '',
-      photo: x.fileId ? thumbUrlFor(req, tenant.id, x.fileId, 1024) : '',
+      guess: x.status === 'check' ? bpGuess(x.ai) : null,
+      // The photo is fetched from /bp/:id/photo with the session, never as a public link.
+      hasPhoto: Boolean(x.fileId),
       createdAt: x.createdAt || null, updatedAt: x.updatedAt || null,
     };
   }
@@ -955,7 +956,10 @@ export function registerAppRoutes(app, deps) {
     num('sys');
     num('dia');
     num('pulse', { optional: true });
-    if (body.date !== undefined || body.time !== undefined || !partial) {
+    if (partial && (body.date === undefined) !== (body.time === undefined)) {
+      // Only the date or only the time: the handler fills the other half from the reading.
+      out.when = { date: body.date, time: body.time };
+    } else if (body.date !== undefined || body.time !== undefined || !partial) {
       const date = body.date ?? zoned(now, timeZone).key;
       const time = body.time ?? zoned(now, timeZone).hm;
       if (!isDayKey(String(date))) fields.date = 'invalid';
@@ -1003,6 +1007,14 @@ export function registerAppRoutes(app, deps) {
     const { tenant, svc } = await resolveBp(req);
     const now = clock();
     const f = readBp(req.body || {}, now, { partial: true });
+    if (f.when) {
+      const cur = await bp.getReading(svc, req.params.id);
+      if (!cur) throw new HttpError(404, 'not_found');
+      const z = zoned(cur.takenAt, timeZone);
+      const half = readBp({ date: f.when.date ?? z.key, time: f.when.time ?? z.hm }, now, { partial: true });
+      delete f.when;
+      f.takenAt = half.takenAt;
+    }
     let r;
     try {
       r = await bp.updateReading(svc, req.params.id, f, { now });
@@ -1012,6 +1024,17 @@ export function registerAppRoutes(app, deps) {
     }
     if (!r) throw new HttpError(404, 'not_found');
     res.json({ reading: bpView(r, req, tenant) });
+  }));
+
+  router.get('/bp/:id/photo', authed(async (req, res) => {
+    const { svc } = await resolveBp(req);
+    const r = await bp.getReading(svc, req.params.id);
+    if (!r?.fileId) throw new HttpError(404, 'not_found');
+    const t = await bp.photoOf(svc, r.fileId, req.query.size === 'l' ? 1024 : 400);
+    if (!t) throw new HttpError(404, 'not_found');
+    res.set('Content-Type', t.contentType);
+    res.set('Cache-Control', 'private, no-store');
+    res.send(t.body);
   }));
 
   router.delete('/bp/:id', authed(async (req, res) => {

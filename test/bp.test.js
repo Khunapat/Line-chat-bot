@@ -114,3 +114,88 @@ test('readings: save, resend is a duplicate, fix an unreadable photo, edit, dele
   assert.equal(await bp.deleteReading(svc, a.reading.id), null);
   assert.equal(await bp.updateReading(svc, 'nope', { sys: 120 }, { now }), null);
 });
+
+// ------------------------------------------------------- review fixes
+
+import { knownPerson, isRecent, homeAverageHigh, bpGuess } from '../web/shared/bp.js';
+
+test('typed readings: names are not cut up, "bpm" is not a name, time words are hints', () => {
+  const p = (t) => parseBpText(t);
+  assert.equal(p('120/80 72 bpm').person, '');
+  assert.equal(p('120/80 72 bpm').pulse, 72);
+  for (const name of ['Chris', 'Diana', 'Pranee', 'มานะ', 'คะแนน']) assert.equal(p(`${name} 120/80`).person, name);
+  assert.equal(p('แม่วัดได้120/80').person, 'แม่');
+  assert.equal(p('ความดันแม่ 120/80').person, 'แม่');
+  assert.equal(p('ครับผม 128/82 72').person, '');
+  assert.equal(p('128/82 72 จ้ะ').person, '');
+  assert.equal(p('แม่ 120/80 นะคะ').person, 'แม่');
+  assert.deepEqual([p('เมื่อคืน 140/90').person, p('เมื่อคืน 140/90').when], ['', 'lastnight']);
+  assert.equal(p('120/80 เมื่อวาน').when, 'yesterday');
+  assert.equal(p('120/80/70').pulse, 70);
+});
+
+test('who an unmentioned message may name', () => {
+  assert.equal(knownPerson('', {}), true);
+  assert.equal(knownPerson('แม่', {}), true);
+  assert.equal(knownPerson('Mom', {}), true);
+  assert.equal(knownPerson('ป้าศรี', { people: ['ป้าศรี'] }), true);
+  assert.equal(knownPerson('jai', { sender: 'Jai' }), true);
+  assert.equal(knownPerson('บ้านเลขที่', { people: ['แม่'] }), false);
+  assert.equal(knownPerson('ราคา บาท', {}), false);
+});
+
+test('recent readings, the home average, the AI guess', () => {
+  const now = new Date('2026-12-20T12:00:00Z');
+  assert.equal(isRecent({ takenAt: '2026-12-20T08:00:00Z' }, now), true);
+  assert.equal(isRecent({ takenAt: '2026-12-19T12:00:00Z' }, now), false);
+  assert.equal(homeAverageHigh({ sys: 136, dia: 80 }), true);
+  assert.equal(homeAverageHigh({ sys: 130, dia: 85 }), true);
+  assert.equal(homeAverageHigh({ sys: 134, dia: 84 }), false);
+  assert.deepEqual(bpGuess({ sys: 138, dia: 88, pulse: 300 }), { sys: 138, dia: 88, pulse: null });
+  assert.equal(bpGuess({ sys: 300, dia: 88 }), null);
+  assert.equal(bpGuess(null), null);
+});
+
+test('AI: memory / average screens are not readings; a bad pulse alone keeps the reading; the irregular mark needs a clear read', () => {
+  const sentAt = new Date('2026-12-20T01:30:00Z');
+  const base = { is_bp_monitor: true, stored_or_average: false, readable: true, systolic: 128, diastolic: 82, pulse: 72, irregular_heartbeat: true, display_date: '', display_time: '', confidence: 0.92 };
+  assert.equal(bp.readingFromAi({ ...base, stored_or_average: true }, { sentAt, timeZone: TZ }).kind, 'stored');
+  const badPulse = bp.readingFromAi({ ...base, pulse: 7 }, { sentAt, timeZone: TZ }).fields;
+  assert.deepEqual([badPulse.status, badPulse.sys, badPulse.pulse], ['ok', 128, null]);
+  assert.equal(bp.readingFromAi(base, { sentAt, timeZone: TZ }).fields.irregular, true);
+  assert.equal(bp.readingFromAi({ ...base, confidence: 0.3 }, { sentAt, timeZone: TZ }).fields.irregular, false);
+  assert.match(bp.bpPrompt('2026-12-20'), /plain or blinking heart next to the pulse is NOT/);
+  assert.deepEqual(bp.BP_SCHEMA.required.slice().sort(), Object.keys(bp.BP_SCHEMA.properties).sort());
+});
+
+test('resends by source; a second measurement a few minutes later is kept', () => {
+  const t = '2026-12-20T01:00:00.000Z';
+  const list = [{ id: 'a', status: 'ok', sys: 120, dia: 80, pulse: null, person: 'แม่', userId: 'U1', takenAt: t, createdAt: t, fileId: 'f1', displayTime: '2026-12-20T08:00' }];
+  const e = (over) => ({ sys: 120, dia: 80, pulse: null, person: 'แม่', userId: 'U1', createdAt: '2026-12-20T01:01:00.000Z', source: 'text', ...over });
+  assert.equal(bp.findResend(list, e({}))?.id, 'a', 'same person, same numbers, 1 minute');
+  assert.equal(bp.findResend(list, e({ createdAt: '2026-12-20T01:04:00.000Z' })), null, 'a real second measurement');
+  assert.equal(bp.findResend(list, e({ userId: 'U2' })), null);
+  assert.equal(bp.findResend(list, e({ source: 'photo', userId: 'U2', fileId: 'f1' }))?.id, 'a');
+  assert.equal(bp.findResend(list, e({ source: 'photo', userId: 'U2', displayTime: '2026-12-20T08:00', createdAt: '2026-12-20T03:00:00.000Z' }))?.id, 'a');
+  assert.equal(bp.findResend(list, e({ source: 'app', takenAt: t }))?.id, 'a');
+  assert.equal(bp.findResend(list, e({ source: 'app', takenAt: '2026-12-20T01:02:00.000Z' })), null);
+});
+
+test('a photo of a typed reading attaches to it; "wrong" keeps the photo and waits; delete trashes the photo', async () => {
+  const svc = makeSvc({ id: 'C' + '2'.repeat(32), type: 'group' });
+  const now = new Date('2026-12-20T01:30:00Z');
+  const typed = (await bp.addReading(svc, { sys: 131, dia: 84, pulse: 70, userId: 'U1', person: 'แม่', source: 'text', takenAt: now.toISOString() }, { now })).reading;
+  const later = new Date(now.getTime() + 3 * 60_000);
+  const att = await bp.attachPhotoToTyped(svc, { sys: 131, dia: 84, pulse: 70, takenAt: later.toISOString(), fileId: 'p1', fileName: 'x.jpg' }, { userId: 'U1', now: later });
+  assert.equal(att.id, typed.id);
+  assert.equal(att.fileId, 'p1');
+  assert.equal(await bp.attachPhotoToTyped(svc, { sys: 131, dia: 84, pulse: 70, takenAt: later.toISOString(), fileId: 'p2' }, { userId: 'U1', now: later }), null, 'already has a photo');
+
+  const muchLater = new Date(now.getTime() + 3 * 3_600_000);
+  const reset = await bp.resetToCheck(svc, typed.id, { userId: 'U9', now: muchLater });
+  assert.deepEqual([reset.status, reset.sys, reset.fileId, reset.ai.sys], ['check', null, 'p1', 131]);
+  assert.equal((await bp.pendingCheck(svc, 'U9', { now: new Date(muchLater.getTime() + 60_000) })).id, typed.id, 'waits for the person who said it was wrong');
+  assert.equal((await bp.deleteReading(svc, typed.id)).id, typed.id);
+  assert.deepEqual(svc.drive.trashed, ['p1']);
+  assert.deepEqual(await bp.people(svc), []);
+});

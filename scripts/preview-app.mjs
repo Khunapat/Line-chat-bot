@@ -20,6 +20,7 @@ import { nextReset } from '../src/providers/usage.js';
 import { fakeTenants, fakeLine, makeSvc, memoryStore } from '../test/helpers/appFakes.js';
 import { addDays, zonedToUtc, todayKey } from '../web/shared/dates.js';
 import path from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
 if (process.env.NODE_ENV === 'production') {
@@ -70,8 +71,10 @@ tenants.attach(ME, mine);
 tenants.attach(GROUP, group);
 tenants.attach(FRIEND, makeSvc({ id: FRIEND }));
 const family = makeSvc({ id: FAMILY });
+// Every made-up monitor photo is the same drawing (test/fixtures/bp-monitor.svg).
+family.drive.thumbnail = async () => ({ body: await readFile(path.join(here, '..', 'test', 'fixtures', 'bp-monitor.svg')), contentType: 'image/svg+xml' });
 tenants.attach(FAMILY, family);
-const thumbs = { f1: '39b03a1325302af74996031ffe636177.svg', f4: '37781f7549052cd921554ccf63eba25c.svg', g2: '0333500b5e2636e519f9e08c7fcbdd4b.svg', bp1: '../../test/fixtures/bp-monitor.svg' };
+const thumbs = { f1: '39b03a1325302af74996031ffe636177.svg', f4: '37781f7549052cd921554ccf63eba25c.svg', g2: '0333500b5e2636e519f9e08c7fcbdd4b.svg' };
 
 async function seed() {
   const s = mine.store;

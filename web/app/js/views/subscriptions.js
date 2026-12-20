@@ -170,10 +170,10 @@ export function renderSubEditor(app, route) {
   const id = route.parts[0] && route.parts[0] !== 'new' ? route.parts[0] : null;
   const el = h('div', { class: 'stack', style: { gap: '14px' } });
   const form = { name: '', status: 'trial', amount: '', currency: 'THB', cycle: 'monthly', trialEndsOn: '', nextChargeOn: '', remind: true, remindTouched: false, note: '', dirty: false, errors: {}, item: null };
-  app.setGuard(() => form.dirty);
+  app.setGuard(() => form.dirty, { body: T('leaveBodyPlain') });
   const back = async () => {
     if (form.dirty) {
-      const ok = await app.confirm({ title: T('leaveTitle'), body: T('leaveBody'), no: T('leaveNo'), yes: T('leaveYes'), danger: true });
+      const ok = await app.confirm({ title: T('leaveTitle'), body: T('leaveBodyPlain'), no: T('leaveNo'), yes: T('leaveYes'), danger: true });
       if (!ok) return;
     }
     app.setGuard(null);

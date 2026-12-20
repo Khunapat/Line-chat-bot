@@ -33,8 +33,10 @@ export function yRange(values, { refs = [], step = 20, floor = 40, pad = 10 } = 
   return { yMin: lo, yMax: Math.max(hi, lo + 2 * step) };
 }
 
-export function timeChart({ series, refs = [], yMin, yMax, step = 20, xLabel = (t) => new Date(t).toISOString().slice(5, 10), ariaLabel = '', width = 360, height = 220 }) {
-  const pad = { l: 34, r: 12, t: 12, b: 26 };
+// A 320-unit-wide drawing with 14-unit text: on a 320px phone the card is
+// about 256px wide, so labels still render near 11px.
+export function timeChart({ series, refs = [], yMin, yMax, step = 20, xLabel = (t) => new Date(t).toISOString().slice(5, 10), ariaLabel = '', width = 320, height = 210 }) {
+  const pad = { l: 36, r: 10, t: 12, b: 28 };
   const W = width - pad.l - pad.r;
   const H = height - pad.t - pad.b;
   const ts = series.flatMap((x) => x.points.map((p) => p.t));
@@ -54,7 +56,7 @@ export function timeChart({ series, refs = [], yMin, yMax, step = 20, xLabel = (
   }
   // x labels
   for (const t of timeTicks(tMin, tMax, Math.min(4, Math.max(2, new Set(ts).size)))) {
-    svg.append(s('text', { x: x(t), y: height - 8, 'text-anchor': t === tMin ? 'start' : t === tMax ? 'end' : 'middle', class: 'ax' }, xLabel(t)));
+    svg.append(s('text', { x: x(t), y: height - 7, 'text-anchor': t === tMin ? 'start' : t === tMax ? 'end' : 'middle', class: 'ax' }, xLabel(t)));
   }
   // reference lines (e.g. 140 / 90)
   for (const r of refs) {

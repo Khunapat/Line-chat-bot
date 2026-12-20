@@ -11,7 +11,7 @@ import { L, currentLang } from './lang.js';
 import { formatDay, formatTime, diffDays, zoned } from '../web/shared/dates.js';
 import { formatMoney, formatPrice } from '../web/shared/money.js';
 import { monthlyTotals } from './subscriptions.js';
-import { bpLevel, pulseLevel } from '../web/shared/bp.js';
+import { bpLevel, pulseLevel, bpGuess, isRecent, homeAverageHigh } from '../web/shared/bp.js';
 
 const C = {
   card: '#F4EFE4',
@@ -1084,7 +1084,7 @@ function bpWhen(r, timeZone) {
 }
 
 /** A reading, big: SYS/DIA, its level, pulse, who and when; chart and undo. */
-export function bpReadingCard(r, { title = L('b_bp_savedTitle'), timeZone, appUrl = '' } = {}) {
+export function bpReadingCard(r, { title = L('b_bp_savedTitle'), timeZone, appUrl = '', now = new Date() } = {}) {
   const level = bpLevel(r.sys, r.dia);
   const pl = pulseLevel(r.pulse);
   const contents = [
@@ -1102,7 +1102,12 @@ export function bpReadingCard(r, { title = L('b_bp_savedTitle'), timeZone, appUr
   if (r.pulse) contents.push(body(`${L('b_bp_pulse', { n: r.pulse })}${pl && pl !== 'normal' ? ` · ${L(`b_bp_pulse_${pl}`)}` : ''}`, { size: 'sm', extra: { weight: 'bold' } }));
   contents.push(muted([r.person, bpWhen(r, timeZone)].filter(Boolean).join(' · ')));
   if (r.irregular) contents.push(body(`⚠️ ${L('b_bp_irregular')}`, { size: 'sm', color: TONE.red }));
-  if (level === 'veryhigh') contents.push(body(L('b_bp_veryHighNote'), { size: 'sm', color: TONE.red, extra: { weight: 'bold', margin: 'md' } }));
+  // Urgent advice only for a reading taken in the last few hours; an old one gets a calm line.
+  if (level === 'veryhigh') {
+    contents.push(isRecent(r, now)
+      ? body(L('b_bp_veryHighNote'), { size: 'sm', color: TONE.red, extra: { weight: 'bold', margin: 'md' } })
+      : body(L('b_bp_veryHighOld'), { size: 'sm', extra: { margin: 'md' } }));
+  }
   contents.push({ type: 'text', text: L('b_bp_guide'), size: 'xxs', color: C.muted, wrap: true, margin: 'md' });
   const footer = [];
   if (appUrl) footer.push(button(L('b_bp_btnChart'), uriAction(label20(L('b_bp_btnChart')), appUrl)));
@@ -1111,10 +1116,9 @@ export function bpReadingCard(r, { title = L('b_bp_savedTitle'), timeZone, appUr
 }
 
 /** A photo the AI could not read with confidence: ask for typed numbers, offer its guess. */
-export function bpCheckCard(r, { noAi = false } = {}) {
-  const g = r.ai;
-  const guess = !noAi && g && g.sys > g.dia && g.sys >= 60 && g.dia >= 30 ? g : null;
-  const contents = [heading(L('b_bp_checkTitle')), body(noAi ? L('b_bp_noAi') : L('b_bp_checkBody'), { size: 'sm', extra: { margin: 'md' } })];
+export function bpCheckCard(r, { noAi = false, title = L('b_bp_checkTitle') } = {}) {
+  const guess = noAi ? null : bpGuess(r.ai);
+  const contents = [heading(title), body(noAi ? L('b_bp_noAi') : L('b_bp_checkBody'), { size: 'sm', extra: { margin: 'md' } })];
   const footer = [];
   if (guess) {
     contents.push(muted(L('b_bp_guess', { sys: guess.sys, dia: guess.dia, pulse: guess.pulse ? ` ${guess.pulse}` : '' })));
@@ -1124,12 +1128,15 @@ export function bpCheckCard(r, { noAi = false } = {}) {
 }
 
 /** "@JaiJa ความดัน": the latest reading, the 7-day average and the change. */
-export function bpSummaryCard(latest, tr, { timeZone, appUrl = '' } = {}) {
+export function bpSummaryCard(latest, tr, { timeZone, appUrl = '', now = new Date() } = {}) {
   if (!latest) return infoCard(L('b_bp_summaryTitle'), [L('b_bp_none')], { buttons: appUrl ? [linkButton(L('b_bp_btnChart'), appUrl)] : [] });
-  const msg = bpReadingCard(latest, { title: L('b_bp_summaryTitle'), timeZone, appUrl });
+  const msg = bpReadingCard(latest, { title: L('b_bp_summaryTitle'), timeZone, appUrl, now });
   const inner = cardOf(msg.contents).contents;
   const extra = [];
-  if (tr?.cur) extra.push(body(L('b_bp_avg7', { sys: tr.cur.sys, dia: tr.cur.dia, n: tr.cur.n }), { size: 'sm', extra: { weight: 'bold', margin: 'lg' } }));
+  if (tr?.cur) {
+    extra.push(body(L('b_bp_avg7', { sys: tr.cur.sys, dia: tr.cur.dia, n: tr.cur.n }), { size: 'sm', extra: { weight: 'bold', margin: 'lg' } }));
+    if (homeAverageHigh(tr.cur)) extra.push(body(L('b_bp_avgHomeHigh'), { size: 'sm', color: TONE.red }));
+  }
   if (tr?.dSys !== null && tr?.dSys !== undefined) {
     extra.push(muted(tr.dSys >= 3 ? L('b_bp_trendUp', { d: tr.dSys }) : tr.dSys <= -3 ? L('b_bp_trendDown', { d: -tr.dSys }) : L('b_bp_trendFlat')));
   }

@@ -42,7 +42,16 @@ test('connected users use the web client; groups borrow the host token', async (
 
   const svc = await t.services(g);
   assert.deepEqual(svc.drive.subFolders, ['Groups', 'Family']);
+  // health data (blood-pressure log) lives outside the shareable group folder
+  assert.deepEqual(svc.health.drive.subFolders, ['บันทึกความดัน', 'Family']);
+  assert.notEqual(svc.health.store, svc.store);
   assert.equal(await t.services(g), svc); // cached while the token is unchanged
+
+  // patch changes only the given fields (a group keeps its folder)
+  await t.patch('C1', { bpLog: true });
+  assert.deepEqual((await t.get('C1')).subFolders, ['Groups', 'Family']);
+  assert.equal((await t.get('C1')).bpLog, true);
+  assert.equal(await t.patch('C404', { bpLog: true }), null);
 
   await t.remove('U2');
   assert.equal(await t.credentials(g), null); // host gone

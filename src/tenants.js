@@ -116,6 +116,19 @@ export class Tenants {
     const store = new Store(drive);
     const calendar = new Calendar(drive.auth, { timeZone: tenant.timeZone || this.timeZone });
     const svc = { drive, store, calendar, tenant };
+    if (tenant.type === 'group') {
+      // Health data (the blood-pressure log) lives outside the group folder,
+      // which the host can share by link: LineArchive/บันทึกความดัน/<group>/.
+      const healthDrive = new DriveArchive({
+        clientId: creds.clientId,
+        clientSecret: creds.clientSecret,
+        refreshToken: creds.refreshToken,
+        rootFolderName: this.rootFolderName,
+        subFolders: ['บันทึกความดัน', (tenant.subFolders || []).at(-1) || tenant.name || tenant.id],
+        timeZone: tenant.timeZone || this.timeZone,
+      });
+      svc.health = { drive: healthDrive, store: new Store(healthDrive) };
+    }
     this.cache.set(tenant.id, { key, svc });
     return svc;
   }

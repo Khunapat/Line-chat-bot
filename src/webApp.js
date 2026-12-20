@@ -15,7 +15,7 @@ const CSP = [
   "default-src 'self'",
   "script-src 'self' https://static.line-scdn.net",
   "connect-src 'self' https://*.line.me https://*.line-scdn.net",
-  "img-src 'self' data: https:",
+  "img-src 'self' data: blob: https:",
   "style-src 'self' 'unsafe-inline'",
   "font-src 'self'",
   "frame-ancestors 'none'",

@@ -444,7 +444,8 @@ test('blood-pressure log: group members only, and only where it is switched on',
   assert.equal(asBob.json.readings.length, 2);
   const [check, ok] = asBob.json.readings; // newest first
   assert.equal(ok.sys, 128);
-  assert.match(ok.thumb, /thumb\/C1+\/fB1/);
+  assert.equal(ok.hasPhoto, true);
+  assert.equal('thumb' in ok || 'photo' in ok, false, 'no public photo links');
   assert.deepEqual(check.guess, { sys: 138, dia: 88, pulse: 70 });
   assert.equal(check.status, 'check');
   assert.deepEqual(asBob.json.people, ['แม่']);
@@ -464,8 +465,10 @@ test('blood-pressure log: add, fix an unclear photo, edit, delete; checks values
   const add = await call('POST', `/bp?ctx=${GROUP}`, { uid: BOB, body: { sys: 135, dia: 85, pulse: 80, date: '2026-10-07', time: '07:30', person: 'พ่อ' } });
   assert.equal(add.status, 201);
   assert.equal(add.json.reading.takenAt, '2026-10-07T00:30:00.000Z');
-  const dup = await call('POST', `/bp?ctx=${GROUP}`, { uid: BOB, body: { sys: 135, dia: 85, pulse: 80, date: '2026-10-07', time: '07:35', person: 'พ่อ' } });
-  assert.equal(dup.json.duplicate, true);
+  const dup = await call('POST', `/bp?ctx=${GROUP}`, { uid: BOB, body: { sys: 135, dia: 85, pulse: 80, date: '2026-10-07', time: '07:30', person: 'พ่อ' } });
+  assert.equal(dup.json.duplicate, true, 'the same minute again is a resend');
+  const second = await call('POST', `/bp?ctx=${GROUP}`, { uid: BOB, body: { sys: 135, dia: 85, pulse: 80, date: '2026-10-07', time: '07:32', person: 'พ่อ' } });
+  assert.equal(second.status, 201, 'a second measurement two minutes later is kept');
   const bad = await call('POST', `/bp?ctx=${GROUP}`, { body: { sys: 80, dia: 120 } });
   assert.equal(bad.status, 400);
   assert.equal(bad.json.fields.values, 'invalid');
@@ -480,10 +483,22 @@ test('blood-pressure log: add, fix an unclear photo, edit, delete; checks values
   assert.equal((await call('PATCH', `/bp/${check.id}?ctx=${GROUP}`, { body: { dia: 200 } })).json.fields.values, 'invalid');
   const moved = await call('PATCH', `/bp/${check.id}?ctx=${GROUP}`, { body: { date: '2026-10-06', time: '20:00', person: 'แม่', pulse: '' } });
   assert.equal(moved.json.reading.takenAt, '2026-10-06T13:00:00.000Z');
+  // only the time: the date stays
+  const timeOnly = await call('PATCH', `/bp/${check.id}?ctx=${GROUP}`, { body: { time: '21:15' } });
+  assert.equal(timeOnly.json.reading.takenAt, '2026-10-06T14:15:00.000Z');
   assert.equal(moved.json.reading.pulse, null);
   assert.equal((await call('PATCH', `/bp/${check.id}?ctx=${GROUP}`, { uid: MALLORY, body: { sys: 120 } })).status, 403);
   assert.equal((await call('DELETE', `/bp/${check.id}?ctx=${GROUP}`, { uid: MALLORY })).status, 403);
+  // the photo: members only, never cached
+  const photo = await fetch(`${base}/bp/${check.id}/photo?ctx=${GROUP}&size=l`, { headers: { authorization: `Bearer ${tokenFor(BOB)}` } });
+  assert.equal(photo.status, 200);
+  assert.equal(photo.headers.get('cache-control'), 'private, no-store');
+  assert.equal(await photo.text(), 'img-fB2-1024');
+  const stranger = await fetch(`${base}/bp/${check.id}/photo?ctx=${GROUP}`, { headers: { authorization: `Bearer ${tokenFor(MALLORY)}` } });
+  assert.equal(stranger.status, 403);
+  assert.equal((await fetch(`${base}/bp/${check.id}/photo?ctx=${GROUP}`)).status, 401);
   assert.equal((await call('DELETE', `/bp/${check.id}?ctx=${GROUP}`)).status, 200);
+  assert.deepEqual(tenants.svcs.get(GROUP).drive.trashed, ['fB2'], 'deleting a reading trashes its photo');
   assert.equal((await call('DELETE', `/bp/${check.id}?ctx=${GROUP}`)).status, 404);
   assert.equal((await call('PATCH', `/bp/nope?ctx=${GROUP}`, { body: { sys: 120 } })).status, 404);
 });

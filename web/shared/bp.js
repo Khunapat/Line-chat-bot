@@ -57,13 +57,32 @@ const THAI_DIGITS = '๐๑๒๓๔๕๖๗๘๙';
 const asciiDigits = (s) => String(s || '').replace(/[๐-๙]/g, (c) => String(THAI_DIGITS.indexOf(c)));
 
 // Words around typed values that say nothing about whose reading it is.
-const FILLER = /(?:ความดัน(?:โลหิต)?|วัด(?:ได้)?|ค่า|ผล|วันนี้|เมื่อเช้า|เช้านี้|เย็นนี้|ตอนเช้า|ตอนเย็น|ครับ|ค่ะ|คะ|นะ|จ้า|bp|blood\s*pressure|mmhg|sys|dia|pul(?:se)?|ชีพจร|หัวใจ|hr|pr|bpm|ครั้ง\/นาที|ครั้ง|[:=,.()]|\s)+/gi;
+// Latin words only as whole words (so "Chris" keeps its "hr"), longest first.
+const LATIN_FILLER = /\b(?:blood\s*pressure|mmhg|bpm|bp|pulse|pul|sys|dia|hr|pr|p)\b/gi;
+// Thai phrases can sit inside a run of Thai text, so they are removed anywhere.
+const THAI_FILLER = /(?:ความดัน(?:โลหิต)?|วัดได้|วัด|ชีพจร|หัวใจ|ครั้ง\/นาที|ครั้งต่อนาที|ครั้ง|วันนี้|เช้านี้|เย็นนี้|คืนนี้|ตอนเช้า|ตอนเย็น|ตอนนี้|เมื่อเช้า|เมื่อกี้|อันนี้|รูปนี้|แก้เป็น|ของ)/g;
+// Polite particles only at the end ("มานะ" stays a name).
+const END_PARTICLES = /(?:^|\s)(?:ครับผม|นะครับ|นะคะ|นะค่ะ|ครับ|คับ|ค่ะ|คะ|นะ|จ้า|จ้ะ|จ๊ะ|ฮะ)$/;
+const LEAD_WORDS = /^(?:ค่า|ผล)\s*/;
+const PUNCT = /[:=,.()!?~"'“”]/g;
+// Time words: they move the reading's time, they are not a name.
+const TIME_HINTS = [[/เมื่อคืน|last\s*night/i, 'lastnight'], [/เมื่อวาน|yesterday/i, 'yesterday'], [/ก่อนนอน/i, ''], [/หลังตื่น(?:นอน)?/i, '']];
+// Who people usually log for in a family group (an unmentioned message may name them).
+export const KIN_WORDS = Object.freeze(['แม่', 'พ่อ', 'ยาย', 'ตา', 'ปู่', 'ย่า', 'ป้า', 'ลุง', 'น้า', 'อา', 'พี่', 'น้อง', 'ผม', 'ฉัน', 'หนู', 'เรา', 'mom', 'mum', 'dad', 'grandma', 'grandpa', 'me']);
+
+function cleanRest(rest) {
+  let r = rest.replace(PUNCT, ' ').replace(LATIN_FILLER, ' ').replace(THAI_FILLER, ' ').replace(/\s+/g, ' ').trim();
+  for (let i = 0; i < 3 && END_PARTICLES.test(r); i++) r = r.replace(END_PARTICLES, '').trim();
+  r = r.replace(LEAD_WORDS, '').trim();
+  return r;
+}
 
 /**
  * Values typed in chat: "128/82 72", "128/82 ชีพจร 72", "แม่ 135/88 p 80",
- * "SYS 128 DIA 82 PUL 72". Returns { sys, dia, pulse, person, strict } or
- * null. `strict` is true when the message is nothing but a reading (and maybe
- * a short name), so a group can log it without mentioning the bot.
+ * "SYS 128 DIA 82 PUL 72", "เมื่อคืน 140/90". Returns { sys, dia, pulse,
+ * person, when: '' | 'yesterday' | 'lastnight', strict } or null. `strict`
+ * means the message is nothing but a reading and at most a short name, so a
+ * group may log it without mentioning the bot (the caller still checks the name).
  */
 export function parseBpText(text) {
   const raw = asciiDigits(text).trim();
@@ -72,7 +91,7 @@ export function parseBpText(text) {
   let dia;
   let pulse = null;
   let rest = raw;
-  const slash = /(\d{2,3})\s*[/\\]\s*(\d{2,3})(?:\s*(?:[/\\,]|\s)\s*(?:(?:ชีพจร|หัวใจ|pul(?:se)?|p|pr|hr)\s*[:=]?\s*)?(\d{2,3}))?/i.exec(raw);
+  const slash = /(\d{2,3})\s*[/\\]\s*(\d{2,3})(?:\s*(?:[/\\,]|\s)\s*(?:(?:ชีพจร|หัวใจ|pul(?:se)?|p|pr|hr)\s*[:=]?\s*)?(\d{2,3})(?:\s*(?:bpm|ครั้ง(?:\/นาที)?))?)?(?!\d)/i.exec(raw);
   if (slash) {
     [sys, dia] = [Number(slash[1]), Number(slash[2])];
     if (slash[3]) pulse = Number(slash[3]);
@@ -86,20 +105,48 @@ export function parseBpText(text) {
     rest = raw.replace(s[0], ' ').replace(d[0], ' ');
   }
   if (pulse === null) {
-    const p = /(?:ชีพจร|หัวใจ|\bpul(?:se)?|\bpr|\bhr|\bbpm)\s*[:=]?\s*(\d{2,3})|(\d{2,3})\s*(?:bpm|ครั้ง)/i.exec(rest);
+    const p = /(?:ชีพจร|หัวใจ|\bpul(?:se)?|\bpr|\bhr|\bp)\s*[:=]?\s*(\d{2,3})(?:\s*(?:bpm|ครั้ง(?:\/นาที)?))?|(\d{2,3})\s*(?:bpm|ครั้ง(?:\/นาที)?)/i.exec(rest);
     if (p) {
       pulse = Number(p[1] || p[2]);
       rest = rest.replace(p[0], ' ');
     }
   }
   if (!validReading({ sys, dia, pulse })) return null;
-  if (/\d/.test(rest.replace(FILLER, ' '))) return null; // other numbers: not just a reading
-  const person = rest.replace(FILLER, ' ').replace(/\s+/g, ' ').trim();
-  return {
-    sys, dia, pulse: pulse || null,
-    person: person.length <= 20 ? person : '',
-    strict: person.length <= 20,
-  };
+  let when = '';
+  for (const [re, key] of TIME_HINTS) {
+    if (re.test(rest)) { when = when || key; rest = rest.replace(re, ' '); }
+  }
+  const person = cleanRest(rest);
+  if (/\d/.test(person)) return null; // other numbers: not just a reading
+  const short = person.length <= 20 && person.split(' ').length <= 2;
+  return { sys, dia, pulse: pulse || null, person: short ? person : '', when, strict: short };
+}
+
+/** Whether `person` is someone this group already logs for, a family word, or the sender. */
+export function knownPerson(person, { people = [], sender = '' } = {}) {
+  if (!person) return true;
+  const norm = (x) => String(x || '').toLowerCase().replace(/\s+/g, '');
+  const p = norm(person);
+  return people.some((x) => norm(x) === p) || norm(sender) === p || KIN_WORDS.includes(p);
+}
+
+/** A reading is "current" for urgent advice when it was taken in the last few hours. */
+export function isRecent(r, now = new Date(), hours = 6) {
+  const t = Date.parse(r?.takenAt);
+  return Number.isFinite(t) && now.getTime() - t <= hours * 3_600_000 && t <= now.getTime() + 10 * 60_000;
+}
+
+/** The AI's numbers, when they make a reading worth offering as "is it this?": pulse dropped if it alone is off. */
+export function bpGuess(ai) {
+  if (!ai || !validReading({ sys: ai.sys, dia: ai.dia, pulse: null })) return null;
+  const pulse = ai.pulse && validReading({ sys: ai.sys, dia: ai.dia, pulse: ai.pulse }) ? ai.pulse : null;
+  return { sys: ai.sys, dia: ai.dia, pulse };
+}
+
+// Home readings are judged on their average: 135/85 or above counts as high.
+export const HOME_AVG_HIGH = Object.freeze({ sys: 135, dia: 85 });
+export function homeAverageHigh(avg) {
+  return Boolean(avg && (avg.sys >= HOME_AVG_HIGH.sys || avg.dia >= HOME_AVG_HIGH.dia));
 }
 
 // ---------------------------------------------------------------- stats

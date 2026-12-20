@@ -22,6 +22,10 @@ export function fakeDrive({ files = [], email = 'jai.example@gmail.com' } = {}) 
       return this.files.map((f) => ({ ...f }));
     },
     async rootFolderLink() { return 'https://drive.google.com/drive/folders/root'; },
+    trashed: [],
+    async thumbnail(id, size) { return { body: Buffer.from(`img-${id}-${size}`), contentType: 'image/jpeg' }; },
+    async trash(id) { this.trashed.push(id); },
+    async uploadToRoot({ name }) { const id = `H${this.trashed.length}${name.length}`; return { id, name }; },
     todayKey: () => '2026-10-07',
   };
 }

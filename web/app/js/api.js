@@ -27,7 +27,7 @@ export function onSessionLost(fn) { onAuthLost = fn; }
  * request('GET', '/planner', { query, body, signal })
  * Resolves with parsed JSON; rejects with ApiError.
  */
-export async function request(method, path, { query, body, signal, auth = true } = {}) {
+export async function request(method, path, { query, body, signal, auth = true, as = 'json' } = {}) {
   const url = new URL(`/api/app${path}`, location.origin);
   if (query) for (const [k, v] of Object.entries(query)) if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, v);
   const ctrl = new AbortController();
@@ -50,6 +50,7 @@ export async function request(method, path, { query, body, signal, auth = true }
     clearTimeout(timer);
     if (signal) signal.removeEventListener('abort', onAbort);
   }
+  if (res.ok && as === 'blob') return res.blob();
   let json = null;
   try { json = await res.json(); } catch { /* non-JSON */ }
   if (!res.ok) {
@@ -66,6 +67,8 @@ export const api = {
   put: (p, body, o) => request('PUT', p, { ...o, body: body ?? {} }),
   patch: (p, body, o) => request('PATCH', p, { ...o, body: body ?? {} }),
   del: (p, o) => request('DELETE', p, o),
+  /** A file behind the session (e.g. a reading's photo), as a Blob. */
+  blob: (p, o) => request('GET', p, { ...o, as: 'blob' }),
 };
 
 /** Random idempotency key for one save attempt (kept across retries). */
