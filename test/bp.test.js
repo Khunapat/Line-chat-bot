@@ -14,7 +14,7 @@ test('typed readings: common shapes, Thai digits, a name in front', () => {
     ['SYS 128 DIA 82 PUL 72', { sys: 128, dia: 82, pulse: 72, person: '' }],
     ['ความดัน 120/80', { sys: 120, dia: 80, pulse: null, person: '' }],
     ['๑๒๘/๘๒ ๗๒', { sys: 128, dia: 82, pulse: 72, person: '' }],
-    ['ยายวัดเมื่อเช้า 150/95 ชีพจร 75 ครับ', { sys: 150, dia: 95, pulse: 75, person: 'ยาย' }],
+    ['ยายวัดเมื่อเช้า 150/95 ชีพจร 75 ครับ', { sys: 150, dia: 95, pulse: 75, person: 'ยายวัด' }], // matchPerson: ยาย
   ];
   for (const [text, want] of cases) {
     const r = parseBpText(text);
@@ -94,7 +94,7 @@ test('readings: save, resend is a duplicate, fix an unreadable photo, edit, dele
   const now = new Date('2026-12-20T01:30:00Z');
   const a = await bp.addReading(svc, { sys: 128, dia: 82, pulse: 72, person: 'แม่', userId: 'U1', source: 'text', takenAt: now.toISOString() }, { now });
   assert.ok(a.reading);
-  const again = await bp.addReading(svc, { sys: 128, dia: 82, pulse: 72, person: 'แม่', userId: 'U1', takenAt: new Date(now.getTime() + 5 * 60_000).toISOString() }, { now });
+  const again = await bp.addReading(svc, { sys: 128, dia: 82, pulse: 72, person: 'แม่', userId: 'U1', takenAt: now.toISOString() }, { now });
   assert.equal(again.duplicate.id, a.reading.id);
   // the same numbers for someone else are their own reading
   assert.ok((await bp.addReading(svc, { sys: 128, dia: 82, pulse: 72, person: 'พ่อ', takenAt: now.toISOString() }, { now })).reading);
@@ -117,7 +117,7 @@ test('readings: save, resend is a duplicate, fix an unreadable photo, edit, dele
 
 // ------------------------------------------------------- review fixes
 
-import { knownPerson, isRecent, homeAverageHigh, bpGuess } from '../web/shared/bp.js';
+import { knownPerson, matchPerson, cleanName, bpQuestion, isRecent, homeAverageHigh, averageLevel, bpGuess } from '../web/shared/bp.js';
 
 test('typed readings: names are not cut up, "bpm" is not a name, time words are hints', () => {
   const p = (t) => parseBpText(t);
@@ -151,6 +151,10 @@ test('recent readings, the home average, the AI guess', () => {
   assert.equal(homeAverageHigh({ sys: 136, dia: 80 }), true);
   assert.equal(homeAverageHigh({ sys: 130, dia: 85 }), true);
   assert.equal(homeAverageHigh({ sys: 134, dia: 84 }), false);
+  assert.equal(homeAverageHigh({ sys: 150, dia: 95, n: 2 }), false, 'two readings are not a home average yet');
+  assert.equal(averageLevel({ sys: 137, dia: 80, n: 10 }), 'homehigh');
+  assert.equal(averageLevel({ sys: 185, dia: 112, n: 10 }), 'veryhigh', 'a very high average keeps its label');
+  assert.equal(averageLevel({ sys: 137, dia: 80, n: 3 }), 'elevated');
   assert.deepEqual(bpGuess({ sys: 138, dia: 88, pulse: 300 }), { sys: 138, dia: 88, pulse: null });
   assert.equal(bpGuess({ sys: 300, dia: 88 }), null);
   assert.equal(bpGuess(null), null);
@@ -186,16 +190,74 @@ test('a photo of a typed reading attaches to it; "wrong" keeps the photo and wai
   const now = new Date('2026-12-20T01:30:00Z');
   const typed = (await bp.addReading(svc, { sys: 131, dia: 84, pulse: 70, userId: 'U1', person: 'แม่', source: 'text', takenAt: now.toISOString() }, { now })).reading;
   const later = new Date(now.getTime() + 3 * 60_000);
-  const att = await bp.attachPhotoToTyped(svc, { sys: 131, dia: 84, pulse: 70, takenAt: later.toISOString(), fileId: 'p1', fileName: 'x.jpg' }, { userId: 'U1', now: later });
+  const att = await bp.attachPhotoToTyped(svc, { sys: 131, dia: 84, pulse: 70, takenAt: later.toISOString(), fileId: 'p1', fileName: 'x.jpg' }, { now: later });
   assert.equal(att.id, typed.id);
   assert.equal(att.fileId, 'p1');
-  assert.equal(await bp.attachPhotoToTyped(svc, { sys: 131, dia: 84, pulse: 70, takenAt: later.toISOString(), fileId: 'p2' }, { userId: 'U1', now: later }), null, 'already has a photo');
+  assert.equal(await bp.attachPhotoToTyped(svc, { sys: 131, dia: 84, pulse: 70, takenAt: later.toISOString(), fileId: 'p2' }, { now: later }), null, 'already has a photo');
 
   const muchLater = new Date(now.getTime() + 3 * 3_600_000);
   const reset = await bp.resetToCheck(svc, typed.id, { userId: 'U9', now: muchLater });
-  assert.deepEqual([reset.status, reset.sys, reset.fileId, reset.ai.sys], ['check', null, 'p1', 131]);
+  assert.deepEqual([reset.status, reset.sys, reset.fileId, reset.rejected.sys, reset.ai], ['check', null, 'p1', 131, undefined]);
+  assert.equal(bp.bpGuess(reset.ai), null, 'the numbers called wrong are not offered again');
   assert.equal((await bp.pendingCheck(svc, 'U9', { now: new Date(muchLater.getTime() + 60_000) })).id, typed.id, 'waits for the person who said it was wrong');
   assert.equal((await bp.deleteReading(svc, typed.id)).id, typed.id);
   assert.deepEqual(svc.drive.trashed, ['p1']);
   assert.deepEqual(await bp.people(svc), []);
+});
+
+test('round 2: how people really type readings', () => {
+  const p = (t) => parseBpText(t);
+  const who = (t, opts = {}) => matchPerson(p(t).person, { people: ['แม่', 'ยายมะลิ', 'ของขวัญ'], sender: 'Nok', ...opts });
+  // time words: longer forms first, and none of them becomes a name
+  for (const [t, when] of [['เมื่อคืนนี้ 140/90', 'lastnight'], ['เมื่อวานเย็น 140/90', 'yesterday'], ['เมื่อวานซืน 140/90', 'daybefore'], ['เมื่อเช้านี้ 130/80', ''], ['ตอนเย็น 130/80', ''], ['เย็น 130/80', ''], ['morning 128/82', ''], ['แม่ 140/90 หลังอาหาร', '']]) {
+    assert.equal(p(t).when, when, t);
+    assert.notEqual(who(t), null, t);
+  }
+  // units and slashes
+  for (const t of ['SYS/DIA/PUL 128/82/72', '128/82 72/min', '128/82 mmHg 72', '128/82 bpm 72', '128/82 72 ครั้งต่อนาที', '128/82 72 ครั้ง ต่อ นาที']) {
+    assert.deepEqual([p(t).sys, p(t).dia, p(t).pulse, p(t).person], [128, 82, 72, ''], t);
+  }
+  // particles, honorifics, possessives
+  for (const [t, name] of [['แม่ค่ะ 128/82', 'แม่'], ['140/90 ค่ะ แม่', 'แม่'], ['คุณแม่ 128/82', 'แม่'], ['my mom 128/82', 'mom'], ["Mom's 128/82", 'Mom'], ['ของแม่ 128/82', 'แม่'], ['ค่าา 120/80', ''], ['120/80 ครับบบ', ''], ['ยายมะลิ 120/80 นะคะ', 'ยายมะลิ'], ['ยายวัดเมื่อเช้า 150/95', 'ยาย'], ['ผม 130/85', ''], ['Nok 130/85', '']]) {
+    assert.equal(who(t), name, t);
+  }
+  assert.equal(who('ของขวัญ 120/80'), 'ของขวัญ', 'a known name is matched as written first');
+  assert.equal(who('มานะ 120/80'), null, 'an unknown name is not a family word');
+  assert.equal(cleanName('มานะ'), 'มานะ');
+  assert.equal(cleanName('น้องมิวค่ะ'), 'น้องมิว');
+  // a bare pair needs something that says blood pressure before it is logged unmentioned
+  assert.equal(p('99/45').signal, false);
+  assert.equal(p('120/80').signal, true);
+  assert.equal(p('ความดัน 95/45').signal, true);
+  assert.equal(p('95/45 60').signal, true);
+  // a question goes to the AI
+  assert.equal(bpQuestion('140/90 สูงไหม'), true);
+  assert.equal(bpQuestion('แม่ 140/90'), false);
+});
+
+test('round 2: resends by person; a photo joins the reading typed for it', async () => {
+  const t = '2026-12-20T01:00:00.000Z';
+  const typed = { id: 'm', status: 'ok', sys: 120, dia: 80, pulse: null, person: 'แม่', userId: 'U1', takenAt: t, createdAt: t, fileId: '', source: 'text' };
+  const e = (over) => ({ sys: 120, dia: 80, pulse: null, person: 'แม่', userId: 'U1', createdAt: '2026-12-20T01:01:00.000Z', source: 'text', ...over });
+  assert.equal(bp.findResend([typed], e({}))?.id, 'm');
+  assert.equal(bp.findResend([typed], e({ person: 'พ่อ' })), null, 'the same numbers for another person');
+  assert.equal(bp.findResend([typed], e({ takenAt: '2026-12-19T01:01:00.000Z' })), null, 'yesterday\'s value typed after today\'s');
+  assert.equal(bp.findResend([typed], e({ source: 'photo', person: 'Nok' })), null, 'a photo is not a resend of a typed reading');
+
+  // typed last night's value a minute ago; the monitor clock says 22:10 yesterday
+  const svc = makeSvc({ id: 'C' + '3'.repeat(32), type: 'group' });
+  const now = new Date('2026-12-20T01:30:00Z');
+  const lastNight = '2026-12-19T14:00:00.000Z';
+  const r = (await bp.addReading(svc, { sys: 131, dia: 84, userId: 'U1', person: 'แม่', source: 'text', takenAt: lastNight }, { now })).reading;
+  const soon = new Date(now.getTime() + 60_000);
+  const photo = { sys: 131, dia: 84, pulse: 70, takenAt: '2026-12-19T15:10:00.000Z' };
+  assert.equal(bp.typedMatch(await bp.listReadings(svc), photo, { now: soon })?.id, r.id, 'matched by when it was typed');
+  const att = await bp.attachPhotoToTyped(svc, { ...photo, fileId: 'p9' }, { now: soon });
+  assert.deepEqual([att.id, att.fileId, att.pulse], [r.id, 'p9', 70], 'the photo fills in the pulse');
+  // much later, by another member, with a different clock: a new reading
+  assert.equal(bp.typedMatch(await bp.listReadings(svc), { ...photo, takenAt: now.toISOString() }, { now: new Date(now.getTime() + 3_600_000) }), null);
+  // a photo a resend made unnecessary goes to the trash
+  await bp.dropPhoto(svc, 'p10');
+  assert.deepEqual(svc.drive.trashed, ['p10']);
+  assert.equal((await bp.attachPhoto(svc, r.id, { fileId: 'p11' }, { now })), null, 'already has a photo');
 });

@@ -118,13 +118,15 @@ export class Tenants {
     const svc = { drive, store, calendar, tenant };
     if (tenant.type === 'group') {
       // Health data (the blood-pressure log) lives outside the group folder,
-      // which the host can share by link: LineArchive/บันทึกความดัน/<group>/.
+      // which the host can share by link: LineArchive/บันทึกความดัน/<group> (<id>)/.
+      // The id keeps two groups (or rooms) with the same name apart.
+      const label = (tenant.subFolders || []).at(-1) || tenant.name || 'Group';
       const healthDrive = new DriveArchive({
         clientId: creds.clientId,
         clientSecret: creds.clientSecret,
         refreshToken: creds.refreshToken,
         rootFolderName: this.rootFolderName,
-        subFolders: ['บันทึกความดัน', (tenant.subFolders || []).at(-1) || tenant.name || tenant.id],
+        subFolders: ['บันทึกความดัน', `${label} (${String(tenant.id).slice(-6)})`],
         timeZone: tenant.timeZone || this.timeZone,
       });
       svc.health = { drive: healthDrive, store: new Store(healthDrive) };

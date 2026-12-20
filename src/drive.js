@@ -244,44 +244,31 @@ export class DriveArchive {
   // --------------------------------------------------------------- search
 
   /**
-   * Find archived files whose name contains `query` (case-insensitive on
-   * Drive's side). Falls back to full-text search when nothing matches by
-   * name. Notes and JSON state are excluded.
+   * Find archived files whose name contains every word of `query`
+   * (case-insensitive). Falls back to Drive's full-text search when nothing
+   * matches by name. Only files in this archive's own folder tree count: the
+   * app's Drive access also covers the owner's other archives (a personal
+   * one, other groups, a group's private health folder), which must not show
+   * up here. Notes and JSON state are excluded.
    */
   async findFiles(query, limit = 5) {
-    const dataId = await this.dataFolder();
-    const base = [
-      `mimeType != '${FOLDER_MIME}'`,
-      `not '${dataId}' in parents`,
-      "name != 'notes.md'",
-      "name != 'Opportunities.md'",
-      "not name contains '.json'",
-      'trashed = false',
-    ];
-    const terms = String(query || '').trim().split(/\s+/).filter(Boolean);
+    const terms = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
     if (terms.length === 0) return this.recentFiles(limit);
-
-    const byName = [...base, ...terms.map((t) => `name contains '${escapeQuery(t)}'`)].join(' and ');
-    let files = await this.list(byName, limit);
-    if (files.length === 0) {
-      const fullText = [...base, `fullText contains '${escapeQuery(terms.join(' '))}'`].join(' and ');
-      files = await this.list(fullText, limit);
-    }
-    return files;
+    const mine = (await this.allFiles()).filter(isListable);
+    const byName = mine.filter((f) => terms.every((t) => String(f.name || '').toLowerCase().includes(t)));
+    if (byName.length) return newestFirst(byName).slice(0, limit);
+    const ids = new Set(mine.map((f) => f.id));
+    const fullText = [
+      `mimeType != '${FOLDER_MIME}'`,
+      'trashed = false',
+      `fullText contains '${escapeQuery(terms.join(' '))}'`,
+    ].join(' and ');
+    return (await this.list(fullText, 50)).filter((f) => ids.has(f.id)).slice(0, limit);
   }
 
-  /** Most recently archived files (excluding notes / state). */
+  /** Most recently archived files in this archive's tree (excluding notes / state). */
   async recentFiles(limit = 5) {
-    const dataId = await this.dataFolder();
-    const q = [
-      `mimeType != '${FOLDER_MIME}'`,
-      `not '${dataId}' in parents`,
-      "name != 'notes.md'",
-      "name != 'Opportunities.md'",
-      "not name contains '.json'",
-      'trashed = false',
-    ].join(' and ');
-    return this.list(q, limit);
+    return newestFirst((await this.allFiles()).filter(isListable)).slice(0, limit);
   }
 
   async list(q, limit) {
@@ -362,6 +349,9 @@ export class DriveArchive {
 }
 
 const FILE_FIELDS = 'id, name, mimeType, webViewLink, modifiedTime, createdTime, size';
+
+const isListable = (f) => f.name !== 'notes.md' && f.name !== 'Opportunities.md' && !/\.json$/i.test(f.name || '');
+const newestFirst = (files) => [...files].sort((a, b) => String(b.modifiedTime || '').localeCompare(String(a.modifiedTime || '')));
 
 function decorate(file, dayKey) {
   return {

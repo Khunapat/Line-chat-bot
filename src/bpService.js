@@ -5,7 +5,7 @@
  *
  *   { id, sys, dia, pulse, irregular, takenAt, displayTime, person, userId,
  *     fileId, fileName, source: 'photo' | 'text' | 'app', status: 'ok' | 'check',
- *     ai?, checkSince?, note, createdAt, updatedAt }
+ *     ai?, rejected?, checkSince?, note, createdAt, updatedAt }
  *
  * `status: 'check'` is a photo without trusted numbers: it waits until
  * someone types them in chat, confirms the AI's guess, or fixes it in the app.
@@ -25,6 +25,7 @@ export const BP_FOLDER = 'บันทึกความดัน';
 const MAX_READINGS = 5000;
 const RESEND_MS = 2 * 60_000;
 const CHECK_WINDOW_MS = 60 * 60_000;
+const ATTACH_MS = 20 * 60_000;
 
 /** Where a group's health data lives: its own Drive folder, not the shareable group folder. */
 export function healthOf(svc) {
@@ -148,21 +149,37 @@ const sameNumbers = (a, b) => a.sys === b.sys && a.dia === b.dia && (a.pulse || 
 /**
  * The saved reading a new one repeats, if any. What counts as a resend
  * depends on where it came from, so a real second measurement a minute
- * later is still logged:
+ * later (or the same numbers for someone else) is still logged:
  *   photo: the same photo file, the same monitor clock with the same numbers,
- *          or the same numbers from the same person within 2 minutes
- *   text:  the same numbers from the same person within 2 minutes
+ *          or the same numbers from the same sender within 2 minutes
+ *   text:  the same numbers for the same person, from the same sender, for
+ *          the same time, within 2 minutes
  *   app:   the same numbers, person and minute
  */
 export function findResend(list, e) {
+  const near = (a, b) => Math.abs(Date.parse(a) - Date.parse(b)) <= RESEND_MS;
   return list.find((r) => {
     if (r.status !== 'ok' || !sameNumbers(r, e)) return false;
-    if (e.source === 'app') return r.takenAt === e.takenAt && cleanPerson(r.person) === e.person;
+    if (e.source === 'app') return r.takenAt === e.takenAt && cleanPerson(r.person) === cleanPerson(e.person);
     if (e.fileId && r.fileId === e.fileId) return true;
     if (e.displayTime && r.displayTime === e.displayTime) return true;
-    const near = Math.abs(Date.parse(r.createdAt || r.takenAt) - Date.parse(e.createdAt)) <= RESEND_MS;
-    return near && Boolean(e.userId) && r.userId === e.userId;
+    if (!e.userId || r.userId !== e.userId || !near(r.createdAt || r.takenAt, e.createdAt)) return false;
+    if (e.source === 'photo') return Boolean(r.fileId);
+    return cleanPerson(r.person) === cleanPerson(e.person) && near(r.takenAt, e.takenAt || e.createdAt);
   }) || null;
+}
+
+/**
+ * The typed reading a monitor photo shows, if it has no photo yet: the same
+ * numbers (a typed reading may leave out the pulse), typed by anyone in the
+ * last 20 minutes or measured within 20 minutes of the monitor's clock.
+ */
+export function typedMatch(list, fields, { now = new Date() } = {}) {
+  const t = Date.parse(fields.takenAt);
+  const within = (a, b) => Math.abs(a - b) <= ATTACH_MS;
+  return sortNewest(list).find((x) => x.status === 'ok' && !x.fileId && x.sys === fields.sys && x.dia === fields.dia
+    && (!x.pulse || !fields.pulse || x.pulse === fields.pulse)
+    && (within(Date.parse(x.createdAt || x.takenAt), now.getTime()) || within(Date.parse(x.takenAt), t))) || null;
 }
 
 /** Save a reading. Returns { reading } or { duplicate } when it repeats one (see findResend). */
@@ -194,20 +211,32 @@ export async function addReading(svc, fields, { now = new Date() } = {}) {
   });
 }
 
-/**
- * The typed reading a photo shows, if it has no photo yet: the same numbers
- * from the same person within 20 minutes. The photo is then attached to it.
- */
-export async function attachPhotoToTyped(svc, fields, { userId, now = new Date() } = {}) {
+/** Attach a monitor photo to the typed reading it shows (see typedMatch). Returns that reading, or null. */
+export async function attachPhotoToTyped(svc, fields, { now = new Date() } = {}) {
   return store(svc).update(DOC, [], (list) => {
-    const t = Date.parse(fields.takenAt);
-    const r = list.find((x) => x.status === 'ok' && !x.fileId && x.userId === userId && sameNumbers(x, fields)
-      && Math.abs(Date.parse(x.takenAt) - t) <= 20 * 60_000);
+    const hit = typedMatch(list, fields, { now });
+    const r = hit && list.find((x) => x.id === hit.id);
     if (!r) return null;
     Object.assign(r, { fileId: fields.fileId, fileName: fields.fileName || '', displayTime: fields.displayTime || r.displayTime || '', updatedAt: now.toISOString() });
+    if (!r.pulse && fields.pulse) r.pulse = fields.pulse;
     if (fields.irregular) r.irregular = true;
     return structuredClone(r);
   });
+}
+
+/** Give a reading that has no photo yet this photo. Returns the reading, or null. */
+export async function attachPhoto(svc, id, { fileId, fileName = '' }, { now = new Date() } = {}) {
+  return store(svc).update(DOC, [], (list) => {
+    const r = list.find((x) => x.id === id && !x.fileId);
+    if (!r) return null;
+    Object.assign(r, { fileId, fileName, updatedAt: now.toISOString() });
+    return structuredClone(r);
+  });
+}
+
+/** Put a photo nobody needs (a resend saved a moment too early) in the Drive trash. */
+export async function dropPhoto(svc, fileId) {
+  await trashPhoto(svc, fileId);
 }
 
 /**
@@ -238,14 +267,16 @@ export async function updateReading(svc, id, patch, { now = new Date() } = {}) {
 
 /**
  * "These numbers are wrong" on a photo reading: keep the photo, clear the
- * numbers and wait for the right ones from the person who said so. The old
- * numbers stay as the guess. Returns the reading, or null.
+ * numbers and wait for the right ones from the person who said so. The
+ * rejected numbers are kept in `rejected`, never offered again as a guess.
+ * Returns the reading, or null.
  */
 export async function resetToCheck(svc, id, { userId, now = new Date() } = {}) {
   return store(svc).update(DOC, [], (list) => {
     const r = list.find((x) => x.id === id);
     if (!r) return null;
-    if (r.status === 'ok' && r.sys) r.ai = { sys: r.sys, dia: r.dia, pulse: r.pulse || 0, confidence: 0 };
+    if (r.status === 'ok' && r.sys) r.rejected = { sys: r.sys, dia: r.dia, pulse: r.pulse || null };
+    delete r.ai;
     Object.assign(r, { sys: null, dia: null, pulse: null, irregular: false, status: 'check', userId: userId || r.userId, checkSince: now.toISOString(), updatedAt: now.toISOString() });
     return structuredClone(r);
   });

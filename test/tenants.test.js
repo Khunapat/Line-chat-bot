@@ -43,8 +43,12 @@ test('connected users use the web client; groups borrow the host token', async (
   const svc = await t.services(g);
   assert.deepEqual(svc.drive.subFolders, ['Groups', 'Family']);
   // health data (blood-pressure log) lives outside the shareable group folder
-  assert.deepEqual(svc.health.drive.subFolders, ['บันทึกความดัน', 'Family']);
+  // (named with the group id, so two groups called "Family" never share one log)
+  assert.deepEqual(svc.health.drive.subFolders, ['บันทึกความดัน', 'Family (C1)']);
   assert.notEqual(svc.health.store, svc.store);
+  await t.upsert({ id: 'Cabcdef123456', type: 'group', name: 'Family', hostUserId: 'U2', subFolders: ['Groups', 'Family'] });
+  const twin = await t.services(await t.get('Cabcdef123456'));
+  assert.deepEqual(twin.health.drive.subFolders, ['บันทึกความดัน', 'Family (123456)']);
   assert.equal(await t.services(g), svc); // cached while the token is unchanged
 
   // patch changes only the given fields (a group keeps its folder)
@@ -55,7 +59,7 @@ test('connected users use the web client; groups borrow the host token', async (
 
   await t.remove('U2');
   assert.equal(await t.credentials(g), null); // host gone
-  assert.equal((await t.list()).length, 2); // owner + orphaned group
+  assert.equal((await t.list()).length, 3); // owner + two orphaned groups
 });
 
 test('services returns null without usable credentials', async () => {

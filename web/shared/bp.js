@@ -58,31 +58,49 @@ const asciiDigits = (s) => String(s || '').replace(/[๐-๙]/g, (c) => String(T
 
 // Words around typed values that say nothing about whose reading it is.
 // Latin words only as whole words (so "Chris" keeps its "hr"), longest first.
-const LATIN_FILLER = /\b(?:blood\s*pressure|mmhg|bpm|bp|pulse|pul|sys|dia|hr|pr|p)\b/gi;
-// Thai phrases can sit inside a run of Thai text, so they are removed anywhere.
-const THAI_FILLER = /(?:ความดัน(?:โลหิต)?|วัดได้|วัด|ชีพจร|หัวใจ|ครั้ง\/นาที|ครั้งต่อนาที|ครั้ง|วันนี้|เช้านี้|เย็นนี้|คืนนี้|ตอนเช้า|ตอนเย็น|ตอนนี้|เมื่อเช้า|เมื่อกี้|อันนี้|รูปนี้|แก้เป็น|ของ)/g;
-// Polite particles only at the end ("มานะ" stays a name).
-const END_PARTICLES = /(?:^|\s)(?:ครับผม|นะครับ|นะคะ|นะค่ะ|ครับ|คับ|ค่ะ|คะ|นะ|จ้า|จ้ะ|จ๊ะ|ฮะ)$/;
-const LEAD_WORDS = /^(?:ค่า|ผล)\s*/;
-const PUNCT = /[:=,.()!?~"'“”]/g;
-// Time words: they move the reading's time, they are not a name.
-const TIME_HINTS = [[/เมื่อคืน|last\s*night/i, 'lastnight'], [/เมื่อวาน|yesterday/i, 'yesterday'], [/ก่อนนอน/i, ''], [/หลังตื่น(?:นอน)?/i, '']];
+const LATIN_FILLER = /\b(?:blood\s*pressure|mmhg|bpm|bp|pulse|pul|sys|dia|hr|pr|p|per|min|minute|this\s+morning|morning|evening|tonight|today|now)\b/gi;
+// Longer Thai phrases are removed anywhere: Thai runs words together
+// ("ความดันแม่"). Short words that also sit inside names (ของ, วัด, เช้า) are
+// only dropped as a word of their own here; matchPerson tries them off a name.
+const THAI_FILLER = /(?:ความดัน(?:โลหิต)?|วัดได้|ชีพจร|หัวใจ|ครั้ง(?:\s*(?:\/|ต่อ)\s*นาที)?|ต่อ\s*นาที|วันนี้|เช้านี้|เย็นนี้|บ่ายนี้|คืนนี้|เมื่อเช้า(?:นี้)?|เมื่อกี้(?:นี้)?|ตอนเช้า|ตอนเย็น|ตอนบ่าย|ตอนค่ำ|ตอนกลางคืน|ตอนนี้|(?:ตอน|หลัง)?ตื่นนอน|หลังตื่น|ก่อนนอน|(?:ก่อน|หลัง)(?:อาหาร|กินข้าว)|อันนี้|รูปนี้|แก้เป็น)/g;
+const LONE_WORDS = new Set(['ของ', 'วัด', 'ค่า', 'ผล', 'เช้า', 'เย็น', 'บ่าย', 'ค่ำ', 'ดึก', 'กลางคืน', 'นี้', 'ตอน', 'night', 'am', 'pm', 'for', 'my']);
+// Polite particles, also drawn out ("ครับบบ", "ค่าา").
+const PARTICLE = '(?:ครับผม|คร้?ับ|ค้?าบ|คับ|ฮับ|ค่ะ|คะ|ค่า|นะ(?:คะ|ค่ะ|ครับ|คับ|จ๊ะ)?|จ้?า|จ้ะ|จ๊ะ|ฮะ|krub|kha|ka)';
+const LONE_PARTICLE = new RegExp(`^${PARTICLE}$`, 'i');
+const TAIL_PARTICLE = new RegExp(`(.)${PARTICLE}$`, 'i');
+const TAIL_PARTICLE_SAFE = /(.)(?:ครับผม|คร้?ับ|ค้?าบ|คับ|ค่ะ|คะ|ค่า|นะ(?:คะ|ค่ะ|ครับ|คับ))$/; // not a bare นะ / จ้า: "มานะ" is a name
+const PUNCT = /[:=,.()!?~"“”/\\\-]/g;
+const drawnOut = (w) => w.replace(/([\u0E00-\u0E7F])\1+$/u, '$1');
+// Time words: they move the reading's time, they are not a name. Longest first.
+const TIME_HINTS = [
+  [/เมื่อวานซืน/, 'daybefore'],
+  [/เมื่อคืน(?:นี้)?|last\s*night/i, 'lastnight'],
+  [/เมื่อวาน(?:นี้)?(?:\s*ตอน)?(?:\s*(?:เช้า|เย็น|บ่าย|ค่ำ))?|yesterday(?:\s+(?:morning|evening|night))?/i, 'yesterday'],
+];
+// Words that say the message is about blood pressure (so a bare "120/80" from an unmentioned chat is a reading).
+const BP_WORDS = /ความดัน|ชีพจร|หัวใจ|ครั้ง|\b(?:bp|sys\w*|dia\w*|pul(?:se)?|mmhg|bpm|blood\s*pressure)\b/i;
 // Who people usually log for in a family group (an unmentioned message may name them).
-export const KIN_WORDS = Object.freeze(['แม่', 'พ่อ', 'ยาย', 'ตา', 'ปู่', 'ย่า', 'ป้า', 'ลุง', 'น้า', 'อา', 'พี่', 'น้อง', 'ผม', 'ฉัน', 'หนู', 'เรา', 'mom', 'mum', 'dad', 'grandma', 'grandpa', 'me']);
+export const KIN_WORDS = Object.freeze(['แม่', 'พ่อ', 'ยาย', 'ตา', 'ปู่', 'ย่า', 'ป้า', 'ลุง', 'น้า', 'อา', 'พี่', 'น้อง', 'mom', 'mum', 'dad', 'grandma', 'grandpa']);
+// "Me": the reading is the sender's own.
+const SELF_WORDS = new Set(['ผม', 'ฉัน', 'หนู', 'เรา', 'ดิฉัน', 'เค้า', 'เอง', 'ของผม', 'ของฉัน', 'me', 'mine', 'myself', 'i']);
 
 function cleanRest(rest) {
-  let r = rest.replace(PUNCT, ' ').replace(LATIN_FILLER, ' ').replace(THAI_FILLER, ' ').replace(/\s+/g, ' ').trim();
-  for (let i = 0; i < 3 && END_PARTICLES.test(r); i++) r = r.replace(END_PARTICLES, '').trim();
-  r = r.replace(LEAD_WORDS, '').trim();
-  return r;
+  const words = rest.replace(/['’]s\b/gi, '').replace(/['’]/g, '').replace(PUNCT, ' ')
+    .replace(LATIN_FILLER, ' ').replace(THAI_FILLER, ' ')
+    .split(/\s+/).filter(Boolean)
+    .filter((w) => !LONE_WORDS.has(w.toLowerCase()) && !LONE_PARTICLE.test(drawnOut(w)));
+  return words.join(' ').trim();
 }
 
 /**
  * Values typed in chat: "128/82 72", "128/82 ชีพจร 72", "แม่ 135/88 p 80",
  * "SYS 128 DIA 82 PUL 72", "เมื่อคืน 140/90". Returns { sys, dia, pulse,
- * person, when: '' | 'yesterday' | 'lastnight', strict } or null. `strict`
- * means the message is nothing but a reading and at most a short name, so a
- * group may log it without mentioning the bot (the caller still checks the name).
+ * person, when: '' | 'yesterday' | 'lastnight' | 'daybefore', strict, signal }
+ * or null. `strict` means the message is nothing but a reading and at most a
+ * short name; `signal` means it says it is blood pressure (a pulse, a word
+ * like ความดัน / SYS, or a typical home-reading shape). A group logs a message
+ * without @JaiJa only when it is strict, has a signal and names someone known
+ * (see matchPerson).
  */
 export function parseBpText(text) {
   const raw = asciiDigits(text).trim();
@@ -91,7 +109,9 @@ export function parseBpText(text) {
   let dia;
   let pulse = null;
   let rest = raw;
-  const slash = /(\d{2,3})\s*[/\\]\s*(\d{2,3})(?:\s*(?:[/\\,]|\s)\s*(?:(?:ชีพจร|หัวใจ|pul(?:se)?|p|pr|hr)\s*[:=]?\s*)?(\d{2,3})(?:\s*(?:bpm|ครั้ง(?:\/นาที)?))?)?(?!\d)/i.exec(raw);
+  const UNIT = '(?:bpm|\\/\\s*min(?:ute)?|per\\s*min(?:ute)?|ครั้ง(?:\\s*(?:\\/|ต่อ)\\s*นาที)?)';
+  const LABEL = '(?:ชีพจร|หัวใจ|pul(?:se)?|p|pr|hr|bpm)';
+  const slash = new RegExp(`(\\d{2,3})\\s*[/\\\\]\\s*(\\d{2,3})(?:\\s*mmhg)?(?:\\s*(?:[/\\\\,]|\\s)\\s*(?:${LABEL}\\s*[:=]?\\s*)?(\\d{2,3})(?:\\s*${UNIT})?)?(?!\\d)`, 'i').exec(raw);
   if (slash) {
     [sys, dia] = [Number(slash[1]), Number(slash[2])];
     if (slash[3]) pulse = Number(slash[3]);
@@ -105,7 +125,7 @@ export function parseBpText(text) {
     rest = raw.replace(s[0], ' ').replace(d[0], ' ');
   }
   if (pulse === null) {
-    const p = /(?:ชีพจร|หัวใจ|\bpul(?:se)?|\bpr|\bhr|\bp)\s*[:=]?\s*(\d{2,3})(?:\s*(?:bpm|ครั้ง(?:\/นาที)?))?|(\d{2,3})\s*(?:bpm|ครั้ง(?:\/นาที)?)/i.exec(rest);
+    const p = new RegExp(`(?:ชีพจร|หัวใจ|\\bpul(?:se)?|\\bpr|\\bhr|\\bp|\\bbpm)\\s*[:=]?\\s*(\\d{2,3})(?:\\s*${UNIT})?|(\\d{2,3})\\s*${UNIT}`, 'i').exec(rest);
     if (p) {
       pulse = Number(p[1] || p[2]);
       rest = rest.replace(p[0], ' ');
@@ -119,15 +139,58 @@ export function parseBpText(text) {
   const person = cleanRest(rest);
   if (/\d/.test(person)) return null; // other numbers: not just a reading
   const short = person.length <= 20 && person.split(' ').length <= 2;
-  return { sys, dia, pulse: pulse || null, person: short ? person : '', when, strict: short };
+  const shape = sys >= 90 && dia >= 50 && sys - dia >= 20 && sys - dia <= 100;
+  const signal = Boolean(pulse) || BP_WORDS.test(raw) || shape;
+  return { sys, dia, pulse: pulse || null, person: short ? person : '', when, strict: short, signal };
+}
+
+const norm = (x) => String(x || '').toLowerCase().replace(/\s+/g, '');
+
+/** Ways a typed name may be written: as is, then without "คุณ" / "my", particles or time words stuck to it. */
+function nameVariants(person) {
+  const out = [person];
+  const strip = (w) => {
+    let x = drawnOut(w);
+    for (let i = 0; i < 2; i++) x = x.replace(TAIL_PARTICLE, '$1');
+    x = x.replace(/^(?:คุณ|ของ|ค่า|ผล|วัด)(?=.)/, '').replace(/(?<=.)(?:วัด)?(?:ตอน)?(?:เช้า|เย็น|บ่าย|ค่ำ|นี้)?$/, '');
+    return x;
+  };
+  const words = person.split(' ').filter((w) => !/^(?:my|for|of)$/i.test(w));
+  out.push(words.map(strip).filter(Boolean).join(' '));
+  return [...new Set(out)];
+}
+
+/**
+ * Whose reading a typed name means: '' for the sender (no name, "ผม", "me",
+ * or the sender's own name), the stored spelling of someone this group logs
+ * for, a family word, or null when it is not a name the group knows.
+ */
+export function matchPerson(person, { people = [], sender = '' } = {}) {
+  if (!person) return '';
+  const known = new Map(people.filter(Boolean).map((p) => [norm(p), p]));
+  for (const v of nameVariants(person)) {
+    const n = norm(v);
+    if (!n || SELF_WORDS.has(n)) return '';
+    if (known.has(n)) return known.get(n);
+    if (sender && norm(sender) === n) return '';
+    if (KIN_WORDS.includes(n)) return v.trim(); // as written ("Mom")
+  }
+  return null;
 }
 
 /** Whether `person` is someone this group already logs for, a family word, or the sender. */
-export function knownPerson(person, { people = [], sender = '' } = {}) {
-  if (!person) return true;
-  const norm = (x) => String(x || '').toLowerCase().replace(/\s+/g, '');
-  const p = norm(person);
-  return people.some((x) => norm(x) === p) || norm(sender) === p || KIN_WORDS.includes(p);
+export function knownPerson(person, opts) {
+  return matchPerson(person, opts) !== null;
+}
+
+/** A new name typed to the bot, tidied: "น้องมิวค่ะ" → "น้องมิว" ("มานะ" stays). */
+export function cleanName(person) {
+  return String(person || '').split(' ').map((w) => drawnOut(w).replace(TAIL_PARTICLE_SAFE, '$1')).join(' ').trim();
+}
+
+/** A question about a reading ("140/90 สูงไหม"), for the AI to answer rather than a value to log. */
+export function bpQuestion(text) {
+  return /[?？]|ไหม|มั้ย|มั๊ย|หรือเปล่า|รึเปล่า|หรือยัง|ป่าว|ปกติ|อันตราย|ยังไง|อย่างไร|ทำไม|ควร|เท่าไหร่|is (?:it|this|that)\b|normal|should\b|why\b/i.test(String(text || ''));
 }
 
 /** A reading is "current" for urgent advice when it was taken in the last few hours. */
@@ -143,10 +206,18 @@ export function bpGuess(ai) {
   return { sys: ai.sys, dia: ai.dia, pulse };
 }
 
-// Home readings are judged on their average: 135/85 or above counts as high.
+// Home readings are judged on their average over several days: 135/85 or
+// above counts as high. A couple of readings are not an average yet.
 export const HOME_AVG_HIGH = Object.freeze({ sys: 135, dia: 85 });
+export const HOME_AVG_MIN = 6;
 export function homeAverageHigh(avg) {
-  return Boolean(avg && (avg.sys >= HOME_AVG_HIGH.sys || avg.dia >= HOME_AVG_HIGH.dia));
+  return Boolean(avg && (avg.n ?? HOME_AVG_MIN) >= HOME_AVG_MIN && (avg.sys >= HOME_AVG_HIGH.sys || avg.dia >= HOME_AVG_HIGH.dia));
+}
+
+/** The level to show for an average: its band, or 'homehigh' when only the home rule (135/85) makes it high. */
+export function averageLevel(avg) {
+  const l = bpLevel(avg?.sys, avg?.dia);
+  return homeAverageHigh(avg) && l !== 'high' && l !== 'veryhigh' ? 'homehigh' : l;
 }
 
 // ---------------------------------------------------------------- stats

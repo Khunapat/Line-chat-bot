@@ -1124,6 +1124,8 @@ export function bpCheckCard(r, { noAi = false, title = L('b_bp_checkTitle') } = 
     contents.push(muted(L('b_bp_guess', { sys: guess.sys, dia: guess.dia, pulse: guess.pulse ? ` ${guess.pulse}` : '' })));
     footer.push(button(L('b_bp_btnGuess', { sys: guess.sys, dia: guess.dia }), postbackAction(label20(L('b_bp_btnGuess', { sys: guess.sys, dia: guess.dia })), `action=bp_ok&id=${r.id}`, L('b_bp_guessSaid', { sys: guess.sys, dia: guess.dia })), 'secondary'));
   }
+  // Not a monitor after all, or the wrong group: take it out of the log.
+  footer.push(button(L('b_bp_btnDrop'), postbackAction(label20(L('b_bp_btnDrop')), `action=bp_drop&id=${r.id}`, L('b_bp_dropSaid')), 'link'));
   return flexMessage(L('b_bp_altCheck'), bubble({ contents, footer }));
 }
 

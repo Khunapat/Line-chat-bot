@@ -312,6 +312,8 @@ a{color:inherit}
 .bpthumb{width:72px;height:72px;object-fit:cover;border-radius:10px;border:2px solid var(--ink);background:var(--quiet);flex:none}
 .bpthumb.sm{width:44px;height:44px;border-width:1.5px}
 .bpthumb.nophoto,.hero.nophoto{visibility:hidden}
+.bpthumb:not([src]),.hero:not([src]){font-size:0;color:transparent}
+.hero.big{aspect-ratio:auto;min-height:240px;max-height:calc(100vh - 140px);border-width:1.5px}
 .chart{width:100%;height:auto;display:block}
 .chart text{font:14px "Bai Jamjuree",system-ui,sans-serif;fill:#686458}
 .chart text.ref{font-weight:700;fill:#3B3B3B}

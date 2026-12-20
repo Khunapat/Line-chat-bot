@@ -7,7 +7,7 @@
 import { h, clear, glyph, uid, srOnly } from '../dom.js';
 import { api, ApiError } from '../api.js';
 import { formatDay, formatTime, zoned, addDays, isDayKey, validTime } from '../../../shared/dates.js';
-import { bpLevel, pulseLevel, summarize, dailySeries, trend, validReading, usable, isRecent, homeAverageHigh } from '../../../shared/bp.js';
+import { bpLevel, pulseLevel, summarize, dailySeries, trend, validReading, usable, isRecent, averageLevel } from '../../../shared/bp.js';
 import { topBar, loader, emptyState, banner } from '../ui.js';
 import { timeChart, yRange, COLORS } from '../bpChart.js';
 
@@ -47,34 +47,59 @@ function tabs(app, ctx, on, who) {
 
 /**
  * Photos are fetched with the session (the server checks the person is still
- * in the group) into in-memory URLs, loaded when they scroll into view and
- * released when the screen closes. There is no public link to a photo.
+ * in the group) into in-memory URLs, loaded when they scroll into view, kept
+ * once per photo and size while the screen is open, and released when it
+ * closes. There is no public link to a photo.
  */
 function photoLoader(ctx) {
-  const urls = [];
+  const cache = new Map(); // `${id}:${size}` -> Promise<object URL>
+  const watched = new Set();
   let dead = false;
   const io = 'IntersectionObserver' in window ? new IntersectionObserver((entries) => {
-    for (const e of entries) if (e.isIntersecting) { io.unobserve(e.target); fetchInto(e.target); }
+    for (const e of entries) if (e.isIntersecting) { io.unobserve(e.target); watched.delete(e.target); fetchInto(e.target); }
   }, { rootMargin: '200px' }) : null;
+  function url(id, size) {
+    const key = `${id}:${size}`;
+    if (!cache.has(key)) {
+      const p = api.blob(`/bp/${encodeURIComponent(id)}/photo`, { query: { ctx, size } }).then((b) => URL.createObjectURL(b));
+      p.catch(() => cache.delete(key)); // a later view may try again
+      cache.set(key, p);
+    }
+    return cache.get(key);
+  }
+  // Images from an earlier repaint that left the page stop being watched. A
+  // new list is built before it is put on the page, so look once it is there.
+  let sweep = 0;
+  function sweepSoon() {
+    clearTimeout(sweep);
+    sweep = setTimeout(() => { for (const old of watched) if (!old.isConnected) { io.unobserve(old); watched.delete(old); } }, 1000);
+  }
   function fetchInto(img) {
-    api.blob(`/bp/${encodeURIComponent(img.dataset.id)}/photo`, { query: { ctx, size: img.dataset.size } })
-      .then((b) => { if (dead) return; const u = URL.createObjectURL(b); urls.push(u); img.src = u; })
+    url(img.dataset.id, img.dataset.size)
+      .then((u) => { if (!dead) img.src = u; })
       .catch(() => { img.classList.add('nophoto'); });
   }
   return {
+    /** An <img> that gets its photo when it comes near the screen (no src until then: the box shows its background). */
     img(r, size, attrs) {
-      const img = h('img', { ...attrs, 'data-id': r.id, 'data-size': size, src: 'data:image/gif;base64,R0lGODlhAQABAAAAACw=' });
-      if (io) io.observe(img); else fetchInto(img);
+      const img = h('img', { ...attrs, 'data-id': r.id, 'data-size': size });
+      if (io) { io.observe(img); watched.add(img); sweepSoon(); } else fetchInto(img);
       return img;
     },
-    /** The full-size photo, opened in a new tab from memory. */
-    async open(r) {
-      const b = await api.blob(`/bp/${encodeURIComponent(r.id)}/photo`, { query: { ctx, size: 'l' } });
-      const u = URL.createObjectURL(b);
-      urls.push(u);
-      window.open(u, '_blank', 'noopener');
+    /** The larger photo in a sheet on this page (a new tab is often blocked in LINE's browser). */
+    view(app, r) {
+      const big = h('img', { class: 'hero big', alt: app.T('bpPhoto'), 'data-id': r.id, 'data-size': 'l' });
+      app.sheet(() => big, { title: app.T('bpPhoto') });
+      fetchInto(big);
     },
-    destroy() { dead = true; io?.disconnect(); for (const u of urls) URL.revokeObjectURL(u); },
+    destroy() {
+      dead = true;
+      clearTimeout(sweep);
+      io?.disconnect();
+      watched.clear();
+      for (const p of cache.values()) p.then((u) => URL.revokeObjectURL(u), () => {});
+      cache.clear();
+    },
   };
 }
 
@@ -259,14 +284,15 @@ export function renderBpChart(app, route) {
     const tr = days ? trend(mine, { now, days }) : null;
 
     // Tiles: average, pulse, count, highest / lowest, change.
-    // A home average is judged against 135/85, not the single-reading bands.
-    const homeHigh = homeAverageHigh(sum);
-    const avgLevel = homeHigh ? 'high' : bpLevel(sum.sys, sum.dia);
+    // A home average over enough readings is also judged against 135/85.
+    const levelText = (lv) => (lv === 'homehigh' ? T('bpHomeHigh') : lv ? T(`b_bp_level_${lv}`) : '');
+    const levelClass = (lv) => `lv-${lv === 'homehigh' ? 'high' : lv}`;
+    const avgLevel = averageLevel(sum);
     const tile = (label, value, sub, cls = '') => h('div', { class: `st ${cls}` }, h('span', null, label), h('b', null, value), sub ? h('span', { class: 'xs' }, sub) : null);
     const when = (x) => (x ? formatDay(zoned(x.takenAt, app.tz).key, lang, 'dm') : '');
     const change = !tr ? '' : tr.dSys === null ? T('bpNoPrev') : tr.dSys >= 3 ? T('bpUp', { d: tr.dSys }) : tr.dSys <= -3 ? T('bpDown', { d: -tr.dSys }) : T('bpSame');
     slot.append(h('div', { class: 'stats' },
-      tile(T('bpAvg'), `${sum.sys}/${sum.dia}`, homeHigh ? T('bpHomeHigh') : avgLevel ? T(`b_bp_level_${avgLevel}`) : '', `lv-${avgLevel}`),
+      tile(T('bpAvg'), `${sum.sys}/${sum.dia}`, levelText(avgLevel), levelClass(avgLevel)),
       tile(T('bpAvgPulse'), sum.pulse ? String(sum.pulse) : T('bpNone'), T('bpPerMin')),
       tile(T('bpHighest'), sum.highest ? `${sum.highest.sys}/${sum.highest.dia}` : T('bpNone'), when(sum.highest)),
       tile(T('bpLowest'), sum.lowest ? `${sum.lowest.sys}/${sum.lowest.dia}` : T('bpNone'), when(sum.lowest)),
@@ -306,7 +332,12 @@ export function renderBpChart(app, route) {
     }
 
     // Morning against afternoon / evening.
-    const part = (label, p) => h('div', { class: 'st' }, h('span', null, label), h('b', null, p.n ? `${p.sys}/${p.dia}` : T('bpNone')), h('span', { class: 'xs' }, p.n ? `${p.n} ${T('bpTimes')}${p.pulse ? ` · ${T('bpPulse')} ${p.pulse}` : ''}` : ''));
+    const part = (label, p) => {
+      const lv = p.n ? averageLevel(p) : '';
+      return h('div', { class: `st ${lv ? levelClass(lv) : ''}` }, h('span', null, label), h('b', null, p.n ? `${p.sys}/${p.dia}` : T('bpNone')),
+        h('span', { class: 'xs' }, p.n ? `${p.n} ${T('bpTimes')}${p.pulse ? ` · ${T('bpPulse')} ${p.pulse}` : ''}` : ''),
+        lv ? h('span', { class: 'xs' }, levelText(lv)) : null);
+    };
     slot.append(h('div', { class: 'stats' }, part(T('bpMorning'), sum.morning), part(T('bpEvening'), sum.evening)));
 
     // How the readings spread over the levels.
@@ -379,7 +410,7 @@ export function renderBpReading(app, route) {
     if (r?.status === 'check') wrap.append(banner('warn', { iconSrc: '/app/img/alert.svg', title: T('bpCheckRow'), body: r.guess ? T('bpGuess', { v: `${r.guess.sys}/${r.guess.dia}${r.guess.pulse ? ` ${r.guess.pulse}` : ''}` }) : T('bpCheckB') }));
     if (r?.hasPhoto) {
       const open = h('button', { class: 'btn sm', type: 'button' }, T('bpOpenPhoto'));
-      open.addEventListener('click', () => photos.open(r).catch(() => app.toast(T('tOpFail'))));
+      open.addEventListener('click', () => photos.view(app, r));
       wrap.append(h('figure', { class: 'card', style: { margin: 0 } },
         photos.img(r, 'l', { class: 'hero', alt: T('bpPhoto') }),
         h('figcaption', { class: 'row xs muted' }, h('span', { class: 'grow' }, [T(`bpFrom_${r.source}`), r.displayTime ? T('bpMonitorClock', { t: r.displayTime.replace('T', ' ') }) : ''].filter(Boolean).join(' · ')), open)));

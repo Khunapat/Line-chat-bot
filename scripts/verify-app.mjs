@@ -283,9 +283,27 @@ await check('blood pressure: log, a photo without numbers gets them, charts draw
   await go(page, `#/bp?ctx=${FAMILY}`);
   await page.waitForTimeout(600);
   assert(await page.locator('.bplatest').count(), 'no latest reading');
+  const loaded = (sel) => page.locator(sel).evaluateAll((els) => els.filter((i) => i.src.startsWith('blob:') && i.naturalWidth > 0).length);
+  assert(await loaded('.bplatest img.bpthumb') === 1, 'latest photo did not load');
+  // a filter repaint reuses the photos already fetched
+  const photoCalls = [];
+  page.on('request', (r) => { if (/\/bp\/[^/]+\/photo/.test(r.url())) photoCalls.push(r.url()); });
+  const chip = page.getByRole('radio', { name: 'แม่' });
+  if (await chip.count()) {
+    await chip.click();
+    await page.waitForTimeout(400);
+    await page.getByRole('radio', { name: 'ทุกคน' }).click();
+    await page.waitForTimeout(600);
+    assert(new Set(photoCalls).size === photoCalls.length, 'a photo was fetched twice: ' + photoCalls.join(' '));
+  }
   await page.locator('.bprow.check').first().click();
   await page.waitForTimeout(900);
-  assert(await page.locator('img.hero').count(), 'photo not shown');
+  assert(await loaded('img.hero') === 1, 'photo not shown');
+  await page.getByRole('button', { name: 'เปิดรูปขนาดใหญ่' }).click();
+  await page.waitForTimeout(600);
+  assert(await loaded('.dlg img.hero.big') === 1, 'larger photo did not open on the page');
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
   const sys = page.locator('input[inputmode="numeric"]').nth(0);
   assert(await sys.inputValue() === '138', 'AI guess not filled in');
   await page.locator('input[inputmode="numeric"]').nth(1).fill('140');

@@ -282,7 +282,7 @@ To change the artwork edit `assets/richmenu-src/richmenu.html`, run
 | `PUBLIC_URL` | Base URL of the service for gallery links. Optional; learned from the first webhook |
 | `GOOGLE_WEB_CLIENT_ID` / `GOOGLE_WEB_CLIENT_SECRET` | "Web application" OAuth client; enables other people connecting their own Drive |
 | `INVITE_CODE` | Word new people must send before they can connect. Optional |
-| `AUTO_SCAN` | `always` (default): read every poster and link and record deadlines; `ask`: offer a button first; `off`. In a group with the blood-pressure log on, monitor photos are read unless this is `off` (then they wait for typed numbers). |
+| `AUTO_SCAN` | `always` (default): read every poster and link and record deadlines; `ask`: offer a button first; `off`. In a group with the blood-pressure log on, monitor photos are read unless this is `off` (then every photo is an ordinary photo and readings come from typed values). |
 | `BOT_NAME` / `USER_NAME` | How the bot refers to itself and to you |
 | `CRON_SECRET` | Shared secret for `/cron/reminders` |
 | `LIFF_ID` | LIFF app id for the web app (`/app`). Optional; without it the app shows "not set up" |
