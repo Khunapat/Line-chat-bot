@@ -37,6 +37,9 @@ export function errorState(app, err, { retry } = {}) {
       h('h2', null, T('driveOffH')), h('p', { class: 'sm muted' }, T('driveOffB')),
       url ? h('a', { class: 'btn pri blk', href: url, target: '_blank', rel: 'noopener' }, T('reconnect')) : h('p', { class: 'xs' }, T('reopen')));
   }
+  if (e.status === 409 && e.code === 'bp_off') {
+    return h('div', { class: 'empty solid', role: 'alert' }, mascotFace(), h('h2', null, T('bpOffH')), h('p', { class: 'sm muted' }, T('bpOffB')));
+  }
   if (e.status === 404 || e.status === 410) {
     return h('div', { class: 'empty solid', role: 'alert' }, mascotFace(), h('h2', null, T('gone')), h('a', { class: 'btn', href: '#/today' }, T('navToday')));
   }

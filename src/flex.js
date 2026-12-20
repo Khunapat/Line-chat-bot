@@ -11,6 +11,7 @@ import { L, currentLang } from './lang.js';
 import { formatDay, formatTime, diffDays, zoned } from '../web/shared/dates.js';
 import { formatMoney, formatPrice } from '../web/shared/money.js';
 import { monthlyTotals } from './subscriptions.js';
+import { bpLevel, pulseLevel } from '../web/shared/bp.js';
 
 const C = {
   card: '#F4EFE4',
@@ -1062,6 +1063,86 @@ export function subscriptionListCard(subs, { pendingCount = 0, timeZone, now = n
     button(L('b_sub_btnConnect'), postbackAction(label20(L('b_sub_btnConnect')), 'action=sub_connect', L('b_sub_btnConnect')), 'secondary'),
   ));
   return flexMessage(L('b_sub_altList', { n: subs.length }), bubble({ contents, footer }));
+}
+
+// ------------------------------------------------------- blood pressure
+
+const BP_TONE = { normal: TONE.olive, elevated: TONE.orange, high: TONE.red, veryhigh: TONE.red, low: TONE.orange };
+const bpValue = (r) => `${r.sys}/${r.dia}`;
+
+function levelPill(text, color) {
+  return {
+    type: 'box', layout: 'vertical', flex: 0, paddingStart: '10px', paddingEnd: '10px', paddingTop: '2px', paddingBottom: '2px',
+    cornerRadius: '999px', backgroundColor: color, borderWidth: '2px', borderColor: C.stroke,
+    contents: [{ type: 'text', text, size: 'xs', weight: 'bold', color: '#FFFFFF' }],
+  };
+}
+
+function bpWhen(r, timeZone) {
+  const z = zoned(r.takenAt, timeZone);
+  return `${formatDay(z.key, currentLang(), 'dm')} ${formatTime(z.hm, currentLang())}`;
+}
+
+/** A reading, big: SYS/DIA, its level, pulse, who and when; chart and undo. */
+export function bpReadingCard(r, { title = L('b_bp_savedTitle'), timeZone, appUrl = '' } = {}) {
+  const level = bpLevel(r.sys, r.dia);
+  const pl = pulseLevel(r.pulse);
+  const contents = [
+    heading(title),
+    {
+      type: 'box', layout: 'horizontal', spacing: 'md', margin: 'lg', alignItems: 'center',
+      contents: [
+        { type: 'text', text: bpValue(r), size: '3xl', weight: 'bold', color: BP_TONE[level] || C.title, flex: 0 },
+        { type: 'text', text: 'mmHg', size: 'sm', color: C.muted, flex: 0, gravity: 'bottom' },
+        { type: 'filler' },
+        level ? levelPill(L(`b_bp_level_${level}`), BP_TONE[level]) : { type: 'filler' },
+      ],
+    },
+  ];
+  if (r.pulse) contents.push(body(`${L('b_bp_pulse', { n: r.pulse })}${pl && pl !== 'normal' ? ` · ${L(`b_bp_pulse_${pl}`)}` : ''}`, { size: 'sm', extra: { weight: 'bold' } }));
+  contents.push(muted([r.person, bpWhen(r, timeZone)].filter(Boolean).join(' · ')));
+  if (r.irregular) contents.push(body(`⚠️ ${L('b_bp_irregular')}`, { size: 'sm', color: TONE.red }));
+  if (level === 'veryhigh') contents.push(body(L('b_bp_veryHighNote'), { size: 'sm', color: TONE.red, extra: { weight: 'bold', margin: 'md' } }));
+  contents.push({ type: 'text', text: L('b_bp_guide'), size: 'xxs', color: C.muted, wrap: true, margin: 'md' });
+  const footer = [];
+  if (appUrl) footer.push(button(L('b_bp_btnChart'), uriAction(label20(L('b_bp_btnChart')), appUrl)));
+  footer.push(textLink(L('b_bp_btnUndo'), postbackAction(label20(L('b_bp_btnUndo')), `action=bp_del&id=${r.id}`, L('b_bp_undoSaid')), { align: 'center', margin: 'md' }));
+  return flexMessage(L('b_bp_altSaved', { value: bpValue(r), level: level ? L(`b_bp_level_${level}`) : '' }), bubble({ contents, footer }));
+}
+
+/** A photo the AI could not read with confidence: ask for typed numbers, offer its guess. */
+export function bpCheckCard(r, { noAi = false } = {}) {
+  const g = r.ai;
+  const guess = !noAi && g && g.sys > g.dia && g.sys >= 60 && g.dia >= 30 ? g : null;
+  const contents = [heading(L('b_bp_checkTitle')), body(noAi ? L('b_bp_noAi') : L('b_bp_checkBody'), { size: 'sm', extra: { margin: 'md' } })];
+  const footer = [];
+  if (guess) {
+    contents.push(muted(L('b_bp_guess', { sys: guess.sys, dia: guess.dia, pulse: guess.pulse ? ` ${guess.pulse}` : '' })));
+    footer.push(button(L('b_bp_btnGuess', { sys: guess.sys, dia: guess.dia }), postbackAction(label20(L('b_bp_btnGuess', { sys: guess.sys, dia: guess.dia })), `action=bp_ok&id=${r.id}`, L('b_bp_guessSaid', { sys: guess.sys, dia: guess.dia })), 'secondary'));
+  }
+  return flexMessage(L('b_bp_altCheck'), bubble({ contents, footer }));
+}
+
+/** "@JaiJa ความดัน": the latest reading, the 7-day average and the change. */
+export function bpSummaryCard(latest, tr, { timeZone, appUrl = '' } = {}) {
+  if (!latest) return infoCard(L('b_bp_summaryTitle'), [L('b_bp_none')], { buttons: appUrl ? [linkButton(L('b_bp_btnChart'), appUrl)] : [] });
+  const msg = bpReadingCard(latest, { title: L('b_bp_summaryTitle'), timeZone, appUrl });
+  const inner = cardOf(msg.contents).contents;
+  const extra = [];
+  if (tr?.cur) extra.push(body(L('b_bp_avg7', { sys: tr.cur.sys, dia: tr.cur.dia, n: tr.cur.n }), { size: 'sm', extra: { weight: 'bold', margin: 'lg' } }));
+  if (tr?.dSys !== null && tr?.dSys !== undefined) {
+    extra.push(muted(tr.dSys >= 3 ? L('b_bp_trendUp', { d: tr.dSys }) : tr.dSys <= -3 ? L('b_bp_trendDown', { d: -tr.dSys }) : L('b_bp_trendFlat')));
+  }
+  // after the reading, before the guide line and the buttons
+  const guideAt = inner.findIndex((c) => c.text === L('b_bp_guide'));
+  inner.splice(guideAt, 0, ...extra);
+  // no "delete" link on the summary
+  const footerBox = inner.at(-1);
+  if (footerBox?.contents) {
+    footerBox.contents = footerBox.contents.filter((c) => !String(c.action?.data || '').startsWith('action=bp_del'));
+    if (!footerBox.contents.length) inner.splice(-2, 2); // LINE refuses an empty box (and its filler)
+  }
+  return msg;
 }
 
 // ----------------------------------------------------------- calendar

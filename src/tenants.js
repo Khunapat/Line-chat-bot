@@ -59,6 +59,21 @@ export class Tenants {
     return t;
   }
 
+  /**
+   * Change a few fields of a registered tenant (e.g. { bpLog: true }) and
+   * nothing else. Unlike upsert, it never fills in defaults, so a group keeps
+   * its folder. Returns the tenant, or null when it is not registered.
+   */
+  async patch(id, fields) {
+    const t = await this.ownerStore.update('tenants.json', {}, (reg) => {
+      if (!reg[id]) return null;
+      reg[id] = { ...reg[id], ...fields };
+      return { ...reg[id] };
+    });
+    this.cache.delete(id);
+    return t;
+  }
+
   async remove(id) {
     const removed = await this.ownerStore.update('tenants.json', {}, (reg) => { const t = reg[id]; delete reg[id]; return t || null; });
     this.cache.delete(id);

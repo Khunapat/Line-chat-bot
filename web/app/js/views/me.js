@@ -57,6 +57,16 @@ export function renderMe(app) {
     }
     wrap.append(counts);
 
+    // Blood-pressure logs of the groups this person is in.
+    const bpGroups = (app.session?.contexts || []).filter((x) => x.type === 'group' && x.bp);
+    if (bpGroups.length) {
+      wrap.append(h('section', { class: 'card' },
+        h('h2', { style: { fontSize: '17px' } }, `🩺 ${T('bpTitle')}`),
+        ...bpGroups.map((g) => h('div', { class: 'row', style: { flexWrap: 'nowrap' } },
+          h('a', { class: 'li grow', href: `#/bp?ctx=${encodeURIComponent(g.id)}` }, h('span', { class: 'grow' }, g.name)),
+          h('a', { class: 'btn sm', href: `#/bp/chart?ctx=${encodeURIComponent(g.id)}`, 'aria-label': `${T('bpChartTab')} ${g.name}` }, T('bpChartTab'))))));
+    }
+
     // Subscriptions and free trials (personal).
     if (me.connected) {
       const sc = c?.subscriptions;

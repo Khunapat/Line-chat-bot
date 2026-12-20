@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300" width="400" height="300">
+  <!-- A made-up blood-pressure monitor screen, for the local preview only. -->
+  <rect width="400" height="300" fill="#DCD7CC"/>
+  <rect x="60" y="30" width="280" height="240" rx="28" fill="#F4F2EC" stroke="#3B3B3B" stroke-width="6"/>
+  <rect x="90" y="60" width="220" height="160" rx="10" fill="#C7D3BE" stroke="#3B3B3B" stroke-width="4"/>
+  <g font-family="monospace" font-weight="700" fill="#2E2E2E">
+    <text x="105" y="82" font-size="14">SYS</text><text x="290" y="112" font-size="52" text-anchor="end">128</text>
+    <text x="105" y="140" font-size="14">DIA</text><text x="290" y="160" font-size="40" text-anchor="end">82</text>
+    <text x="105" y="200" font-size="14">PUL</text><text x="290" y="205" font-size="30" text-anchor="end">72</text>
+  </g>
+  <circle cx="200" cy="245" r="14" fill="#8B9270" stroke="#3B3B3B" stroke-width="3"/>
+</svg>

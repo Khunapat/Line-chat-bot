@@ -14,6 +14,7 @@ import { renderLibrary, renderFile } from './views/library.js';
 import { renderMe, renderLang, renderTone, renderHelp, renderPrivacy } from './views/me.js';
 import { renderWelcome } from './views/welcome.js';
 import { renderSubscriptions, renderSubEditor, renderConnect } from './views/subscriptions.js';
+import { renderBp, renderBpChart, renderBpReading } from './views/bp.js';
 
 const LIFF_SDK = 'https://static.line-scdn.net/liff/edge/2/sdk.js';
 const root = document.getElementById('app');
@@ -199,7 +200,7 @@ function tabOf(name) {
   if (['today', 'reminders', 'reminder', 'reminder-done', ''].includes(name)) return 'today';
   if (['deadlines', 'deadline', 'deadline-alerts'].includes(name)) return 'deadlines';
   if (['library', 'file'].includes(name)) return 'library';
-  if (['me', 'subscriptions', 'subscription'].includes(name)) return 'me';
+  if (['me', 'subscriptions', 'subscription', 'bp'].includes(name)) return 'me';
   return null;
 }
 
@@ -264,6 +265,7 @@ const VIEWS = {
   welcome: renderWelcome,
   subscriptions: (a, r) => (r.parts[0] === 'connect' ? renderConnect(a, r) : renderSubscriptions(a, r)),
   subscription: renderSubEditor,
+  bp: (a, r) => (r.parts[0] === 'chart' ? renderBpChart(a, r) : r.parts[0] ? renderBpReading(a, r) : renderBp(a, r)),
 };
 
 function render() {

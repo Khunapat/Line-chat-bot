@@ -32,6 +32,7 @@ const TZ = 'Asia/Bangkok';
 const ME = 'U' + '0'.repeat(31) + '1';
 const FRIEND = 'U' + '0'.repeat(31) + '2';
 const GROUP = 'C' + '0'.repeat(31) + '5';
+const FAMILY = 'C' + '0'.repeat(31) + '6';
 const port = Number(process.env.PORT || 8090);
 const today = todayKey(TZ);
 const at = (dayOffset, hm) => zonedToUtc(addDays(today, dayOffset), hm, TZ);
@@ -44,6 +45,7 @@ const tenants = fakeTenants({
     { id: ME, type: 'user', name: 'Jai' },
     { id: FRIEND, type: 'user', name: 'เพื่อน A' },
     { id: GROUP, type: 'group', name: 'กลุ่ม 5 ซิปๆ', hostUserId: ME, subFolders: ['Groups', 'กลุ่ม 5 ซิปๆ'] },
+    { id: FAMILY, type: 'group', name: 'บ้านเรา', hostUserId: ME, subFolders: ['Groups', 'บ้านเรา'], bpLog: true },
   ],
 });
 
@@ -67,7 +69,9 @@ const group = makeSvc({ id: GROUP }, {
 tenants.attach(ME, mine);
 tenants.attach(GROUP, group);
 tenants.attach(FRIEND, makeSvc({ id: FRIEND }));
-const thumbs = { f1: '39b03a1325302af74996031ffe636177.svg', f4: '37781f7549052cd921554ccf63eba25c.svg', g2: '0333500b5e2636e519f9e08c7fcbdd4b.svg' };
+const family = makeSvc({ id: FAMILY });
+tenants.attach(FAMILY, family);
+const thumbs = { f1: '39b03a1325302af74996031ffe636177.svg', f4: '37781f7549052cd921554ccf63eba25c.svg', g2: '0333500b5e2636e519f9e08c7fcbdd4b.svg', bp1: '../../test/fixtures/bp-monitor.svg' };
 
 async function seed() {
   const s = mine.store;
@@ -119,6 +123,20 @@ async function seed() {
   const old = await subs.saveSubscription(mine, { name: 'Old Music App', amount: 129, cycle: 'monthly' }, o);
   await subs.updateSubscription(mine, old.sub.id, { status: 'cancelled' }, o);
   await subs.recordCharge(mine, { kind: 'charge', merchant: 'SPOTIFY P1A2B3', amount: 149, on: day(0), time: '10:05', cardLast4: '1234' }, { ...o, source: 'sms' });
+  // Blood pressure (made-up numbers): two people, about six weeks, a slow rise for one.
+  const bpMod = await import('../src/bpService.js');
+  for (let d = 42; d >= 0; d--) {
+    for (const [who, hm, base] of [['แม่', '07:30', 128], ['แม่', '20:10', 134], ['พ่อ', '08:15', 142]]) {
+      if (who === 'พ่อ' && d % 3) continue;
+      const wobble = ((d * 7 + hm.length * 3 + who.length) % 9) - 4;
+      const drift = who === 'แม่' ? Math.round((42 - d) / 6) : 0;
+      const sys = base + wobble + drift;
+      const dia = Math.round(sys * 0.62) + (wobble % 3);
+      await bpMod.addReading(family, { sys, dia, pulse: 68 + ((d + hm.length) % 12), person: who, fileId: d % 4 === 0 ? 'bp1' : '', source: d % 4 === 0 ? 'photo' : 'text', takenAt: zonedToUtc(day(-d), hm, TZ) }, { now: new Date() });
+    }
+  }
+  await bpMod.addReading(family, { sys: 182, dia: 111, pulse: 104, irregular: true, person: 'พ่อ', fileId: 'bp1', source: 'photo', takenAt: at(-1, '21:00') }, { now: new Date() });
+  await bpMod.addReading(family, { status: 'check', person: 'แม่', fileId: 'bp1', source: 'photo', takenAt: at(0, '09:05'), ai: { sys: 138, dia: 86, pulse: 0, confidence: 0.4 } }, { now: new Date() });
   await group.store.update('links.json', [], (list) => { list.push({ id: 'l2', url: 'https://example.com/brief', title: 'Project brief (example)', host: 'example.com', day: day(-3), at: at(-3, '12:00') }); });
   await group.store.update('files.json', {}, (idx) => { idx.g1 = { caption: 'สไลด์นำเสนองานกลุ่ม' }; idx.g2 = { caption: 'กระดานสรุปงานกลุ่ม' }; });
 }
@@ -167,7 +185,7 @@ registerMoneyHook(app, { tenants, prefs, secret: 'preview-only-secret', provider
 registerWebApp(app, { maxAge: 0 });
 registerAppRoutes(app, {
   tenants,
-  lineClient: fakeLine({ members: { [GROUP]: [ME, FRIEND] }, profiles: { [ME]: 'Jai', [FRIEND]: 'เพื่อน A' } }),
+  lineClient: fakeLine({ members: { [GROUP]: [ME, FRIEND], [FAMILY]: [ME] }, profiles: { [ME]: 'Jai', [FRIEND]: 'เพื่อน A' } }),
   sessionSecret: 'preview-only-secret',
   prefs,
   timeZone: TZ,

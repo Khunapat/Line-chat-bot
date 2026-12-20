@@ -22,6 +22,8 @@
  *   PATCH/DELETE /api/app/subscriptions/:id
  *   POST /api/app/subscriptions/pending/:id  answer "is this new charge a subscription?"
  *   GET/POST /api/app/money-hook          the person's forwarding link for bank e-mails / SMS
+ *   GET/POST /api/app/bp?ctx=<group>      blood-pressure log of a group that has it on (members only)
+ *   PATCH/DELETE /api/app/bp/:id?ctx=<group>
  *
  * Every data route needs `Authorization: Bearer <session>` issued by
  * /session after LINE verified the ID token. `ctx=me` (default) is the
@@ -43,6 +45,8 @@ import { shortId } from './store.js';
 import * as subs from './subscriptionService.js';
 import { chargeDatesBetween, monthlyTotals, CYCLES, STATUSES } from './subscriptions.js';
 import { hookToken, newNonce } from './moneyHook.js';
+import * as bp from './bpService.js';
+import { validReading } from '../web/shared/bp.js';
 
 const GROUP_ID = /^[CR][0-9a-f]{32}$/;
 const MEMBER_TTL_MS = 10 * 60 * 1000;
@@ -81,7 +85,7 @@ function isDriveAuthError(err) {
  * @param deps.prefs         Prefs store
  * @param deps.timeZone      tenant time zone (Asia/Bangkok)
  * @param deps.aiUsage       async (now) => usage snapshot, or null when AI is off
- * @param deps.thumbUrlFor   (req, tenantId, fileId) => signed thumbnail URL
+ * @param deps.thumbUrlFor   (req, tenantId, fileId, size?) => signed thumbnail URL
  * @param deps.connectUrlFor (req, userId) => signed Drive connect URL, or ''
  * @param deps.onLangChanged async (userId, lang) => { menuSwitched }
  * @param deps.settings      { liffId, rootFolderName, botName, multiUser, preview }
@@ -175,7 +179,7 @@ export function registerAppRoutes(app, deps) {
       try {
         if (await canAccessGroup(userId, t)) {
           const host = t.hostUserId ? await tenants.get(t.hostUserId) : null;
-          out.push({ id: t.id, type: 'group', name: t.name || 'Group', hostName: host?.name || '', isHost: t.hostUserId === userId });
+          out.push({ id: t.id, type: 'group', name: t.name || 'Group', hostName: host?.name || '', isHost: t.hostUserId === userId, bp: Boolean(t.bpLog) });
         }
       } catch { /* skip groups LINE cannot answer for right now */ }
       if (out.length >= 30) break;
@@ -912,6 +916,109 @@ export function registerAppRoutes(app, deps) {
     else if (action === 'regenerate' || !nonce) nonce = newNonce();
     await prefs.setHookNonce(req.uid, nonce);
     res.json(await hookPayload(req, nonce));
+  }));
+
+  // -------------------------------------------------- blood pressure
+  // A group's log, for its host and current members only (resolve checks
+  // membership with LINE). Personal libraries have no log.
+
+  async function resolveBp(req) {
+    const r = await resolve(req);
+    if (r.kind !== 'group' || !r.tenant.bpLog) throw new HttpError(409, 'bp_off');
+    return r;
+  }
+
+  function bpView(x, req, tenant) {
+    return {
+      id: x.id, sys: x.sys ?? null, dia: x.dia ?? null, pulse: x.pulse ?? null, irregular: Boolean(x.irregular),
+      takenAt: x.takenAt, displayTime: x.displayTime || '', person: x.person || '', source: x.source || 'text',
+      status: x.status === 'check' ? 'check' : 'ok', note: x.note || '',
+      guess: x.status === 'check' && x.ai && x.ai.sys ? { sys: x.ai.sys, dia: x.ai.dia, pulse: x.ai.pulse || null } : null,
+      thumb: x.fileId ? thumbUrlFor(req, tenant.id, x.fileId, 400) : '',
+      photo: x.fileId ? thumbUrlFor(req, tenant.id, x.fileId, 1024) : '',
+      createdAt: x.createdAt || null, updatedAt: x.updatedAt || null,
+    };
+  }
+
+  /** Body -> reading fields; `partial` lets fields be left out. Times are wall-clock date + time in the tenant zone. */
+  function readBp(body, now, { partial }) {
+    const fields = {};
+    const out = {};
+    const num = (k, { optional = false } = {}) => {
+      const v = body[k];
+      if (v === undefined) { if (!partial && !optional) fields[k] = 'required'; return; }
+      if (optional && (v === null || v === '' || v === 0)) { out[k] = null; return; }
+      const n = Number(v);
+      if (!Number.isInteger(n)) fields[k] = 'invalid';
+      else out[k] = n;
+    };
+    num('sys');
+    num('dia');
+    num('pulse', { optional: true });
+    if (body.date !== undefined || body.time !== undefined || !partial) {
+      const date = body.date ?? zoned(now, timeZone).key;
+      const time = body.time ?? zoned(now, timeZone).hm;
+      if (!isDayKey(String(date))) fields.date = 'invalid';
+      if (!validTime(String(time))) fields.time = 'invalid';
+      if (!fields.date && !fields.time) {
+        const at = zonedToUtc(date, time, timeZone);
+        if (Date.parse(at) > now.getTime() + 10 * 60_000) fields.when = 'future';
+        else out.takenAt = at;
+      }
+    }
+    if (body.person !== undefined) {
+      if (String(body.person).length > 30) fields.person = 'too_long';
+      else out.person = String(body.person);
+    }
+    if (body.note !== undefined) out.note = String(body.note).slice(0, 200);
+    if (body.irregular !== undefined) out.irregular = Boolean(body.irregular);
+    if (!Object.keys(fields).length && (out.sys !== undefined || out.dia !== undefined || !partial)) {
+      if (!partial && !validReading(out)) fields.values = 'invalid';
+    }
+    if (Object.keys(fields).length) throw bad(fields);
+    return out;
+  }
+
+  router.get('/bp', authed(async (req, res) => {
+    const { tenant, svc } = await resolveBp(req);
+    const now = clock();
+    const list = await bp.listReadings(svc);
+    const people = [...new Set(list.map((x) => x.person).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    res.json({
+      group: { id: tenant.id, name: tenant.name || 'Group' }, timeZone, now: now.toISOString(), today: zoned(now, timeZone).key,
+      people, readings: list.map((x) => bpView(x, req, tenant)),
+    });
+  }));
+
+  router.post('/bp', authed(async (req, res) => {
+    const { tenant, svc } = await resolveBp(req);
+    const now = clock();
+    const f = readBp(req.body || {}, now, { partial: false });
+    const r = await bp.addReading(svc, { ...f, userId: req.uid, source: 'app' }, { now });
+    if (r.duplicate) return res.status(200).json({ reading: bpView(r.duplicate, req, tenant), duplicate: true });
+    res.status(201).json({ reading: bpView(r.reading, req, tenant), duplicate: false });
+  }));
+
+  router.patch('/bp/:id', authed(async (req, res) => {
+    const { tenant, svc } = await resolveBp(req);
+    const now = clock();
+    const f = readBp(req.body || {}, now, { partial: true });
+    let r;
+    try {
+      r = await bp.updateReading(svc, req.params.id, f, { now });
+    } catch (err) {
+      if (err.code === 'invalid') throw bad({ values: 'invalid' });
+      throw err;
+    }
+    if (!r) throw new HttpError(404, 'not_found');
+    res.json({ reading: bpView(r, req, tenant) });
+  }));
+
+  router.delete('/bp/:id', authed(async (req, res) => {
+    const { svc } = await resolveBp(req);
+    const removed = await bp.deleteReading(svc, req.params.id);
+    if (!removed) throw new HttpError(404, 'not_found');
+    res.json({ ok: true });
   }));
 
   // ------------------------------------------------------- connection

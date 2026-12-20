@@ -15,6 +15,7 @@ import {
   infoCard, linkButton, postbackButton, opportunityCard, opportunityListCard, scanOfferCard,
   deadlineAlertsMessage, alertSettingsCard, appliedCard, deletedCard,
   chargeQuestionCard, subscriptionCard, subscriptionAlertsMessage, chargeNoticeCard, subscriptionListCard,
+  bpReadingCard, bpCheckCard, bpSummaryCard,
 } from './flex.js';
 import {
   extractFromMedia, extractFromText, fetchPageText, sortOpportunities,
@@ -44,6 +45,8 @@ import * as subs from './subscriptionService.js';
 import { monthlyTotals } from './subscriptions.js';
 import { parseKnownFormats, fingerprint as chargeFingerprint } from './chargeParse.js';
 import { registerMoneyHook, hookToken, newNonce } from './moneyHook.js';
+import * as bp from './bpService.js';
+import { parseBpText, trend as bpTrend } from '../web/shared/bp.js';
 
 requireConfig();
 
@@ -447,7 +450,7 @@ registerAppRoutes(app, {
   timeZone: tz,
   verifyIdToken: (idToken) => verifyLineIdToken(idToken, { channelId: config.lineLoginChannelId }),
   aiUsage: async (now) => (provider ? aiUsage.snapshot(provider.models, now) : null),
-  thumbUrlFor: (req, tenantId, fileId) => thumbUrl(publicBase || baseUrlOf(req), config.gallerySecret, tenantId, fileId),
+  thumbUrlFor: (req, tenantId, fileId, size) => thumbUrl(publicBase || baseUrlOf(req), config.gallerySecret, tenantId, fileId, size),
   connectUrlFor: (req, userId) => connectUrl(publicBase || baseUrlOf(req), config.gallerySecret, userId),
   onLangChanged: linkRichMenuFor,
   hookBaseFor: (req) => publicBase || baseUrlOf(req),
@@ -556,7 +559,13 @@ async function handleEventIn(event) {
     const message = event.message;
     switch (message.type) {
       case 'text':
-        if (chatType !== 'user' && !addressedToBot(message)) return; // stay quiet in group chatter
+        if (chatType !== 'user' && !addressedToBot(message)) {
+          // A blood-pressure group logs "128/82 72" without @JaiJa; other chatter stays quiet.
+          const typed = tenant.bpLog ? parseBpText(message.text) : null;
+          if (!typed?.strict) return;
+          await handleBpText(typed, ctx);
+          break;
+        }
         await handleText(stripMention(message), ctx);
         break;
       case 'location': {
@@ -570,6 +579,10 @@ async function handleEventIn(event) {
       case 'video':
       case 'audio':
       case 'file': {
+        if (message.type === 'image' && tenant.bpLog && chatType !== 'user') {
+          await handleBpPhoto(message, ctx);
+          break;
+        }
         const brain = brainFor(tenant);
         const keepBytes = message.type === 'image' || message.type === 'file';
         const { saved, buffer, mimeType } = await archiveBinary(message, now, { keepBytes }, ctx);
@@ -711,6 +724,24 @@ function escapeRegex(s) {
 async function handleText(text, ctx) {
   const trimmed = text.trim();
   const brain = brainFor(ctx.tenant);
+
+  // Blood-pressure log (groups): switch on / off, the latest reading, typed values.
+  const bpCmd = /^(?:(เปิด|ปิด)(?:การ)?บันทึก(?:ค่า)?ความดัน|bp\s+(on|off))$/i.exec(trimmed);
+  if (bpCmd) {
+    await setBpLog(ctx, (bpCmd[1] || bpCmd[2]).toLowerCase() === 'เปิด' || (bpCmd[2] || '').toLowerCase() === 'on');
+    return;
+  }
+  if (/^(?:ดู)?(?:ค่า)?ความดัน(?:ล่าสุด)?$|^bp$/i.test(trimmed) && ctx.tenant?.bpLog) {
+    await bpSummary(ctx);
+    return;
+  }
+  if (ctx.tenant?.bpLog && ctx.chatType !== 'user') {
+    const typed = parseBpText(trimmed);
+    if (typed) {
+      await handleBpText(typed, ctx);
+      return;
+    }
+  }
 
   if (/^(?:เชื่อม|connect)\s*(drive|google|ไดรฟ์)/i.test(trimmed)) {
     ctx.attachments.push(multiUserEnabled() ? connectCard(ctx.userId) : textMessage(L('b_ownerConnected')));
@@ -1049,6 +1080,26 @@ async function handlePostback(event, ctx) {
     case 'sub_connect':
       await connectBankCard(ctx);
       return;
+    case 'bp_del': {
+      const removed = await bp.deleteReading(ctx.svc, id);
+      ctx.attachments.push(textMessage(removed ? L('b_bp_deleted', { value: removed.sys ? `${removed.sys}/${removed.dia}` : L('b_bp_checkTitle').replace(/^🩺\s*/, '') }) : L('b_bp_gone')));
+      return;
+    }
+    case 'bp_ok': {
+      // "Yes, that's right" on the AI's guess for an unclear photo.
+      const r = await bp.getReading(ctx.svc, id);
+      if (!r || r.status !== 'check' || !r.ai) return void ctx.attachments.push(textMessage(L('b_bp_gone')));
+      try {
+        const u = await bp.updateReading(ctx.svc, id, { sys: r.ai.sys, dia: r.ai.dia, pulse: r.ai.pulse || null }, { now: ctx.now });
+        ctx.attachments.push(bpReadingCard(u, { timeZone: tz, appUrl: bpAppUrl(ctx) }));
+      } catch {
+        ctx.attachments.push(textMessage(L('b_bp_checkBody')));
+      }
+      return;
+    }
+    case 'bp_summary':
+      await bpSummary(ctx);
+      return;
     case 'list_reminders':
     case 'menu_reminders':
       await handlers.list_reminders({}, ctx);
@@ -1137,6 +1188,10 @@ async function handlePostback(event, ctx) {
         ...(provider ? [postbackButton(L('b_btnAi'), 'action=menu_ai', L('b_btnAiSaid'))] : []),
       ] });
       if (personalChat(ctx)) buttons.push(postbackButton(L('b_sub_btnSubs'), 'action=sub_list', L('b_sub_btnSubsSaid')));
+      if (ctx.tenant.type === 'group' && ctx.tenant.bpLog) {
+        lines.push(L('b_bp_settingsLine', { state: L('b_bp_stateOn') }));
+        buttons.push(postbackButton(L('b_bp_btnSettings'), 'action=bp_summary', L('b_bp_chartSaid')));
+      }
       if (ctx.tenant.type === 'group' && ctx.tenant.hostUserId === ctx.userId) {
         buttons.push(postbackButton(L('b_shareFolder'), 'action=group_share', L('b_shareFolder')));
       } else if (ctx.chatType === 'user' && !tenants.isOwner(ctx.userId) && multiUserEnabled()) {
@@ -1158,27 +1213,31 @@ async function handlePostback(event, ctx) {
 // Media
 // ---------------------------------------------------------------------------
 
-async function archiveBinary(message, when, { keepBytes = false } = {}, ctx) {
-  let body;
-  let mimeType;
+/** The bytes of a LINE media message: { body (stream), mimeType }. */
+async function messageContent(message) {
   if (message.contentProvider?.type === 'external' && message.contentProvider.originalContentUrl) {
     const resp = await fetch(message.contentProvider.originalContentUrl);
     if (!resp.ok) throw new Error(`external media fetch failed: ${resp.status}`);
-    mimeType = resp.headers.get('content-type') || 'application/octet-stream';
-    body = resp.body;
-  } else {
-    const r = await lineBlob.getMessageContentWithHttpInfo(message.id);
-    mimeType = r.httpResponse.headers.get('content-type') || 'application/octet-stream';
-    body = r.body;
+    return { body: resp.body, mimeType: resp.headers.get('content-type') || 'application/octet-stream' };
   }
+  const r = await lineBlob.getMessageContentWithHttpInfo(message.id);
+  return { body: r.body, mimeType: r.httpResponse.headers.get('content-type') || 'application/octet-stream' };
+}
+
+async function readAll(body) {
+  const chunks = [];
+  for await (const c of body) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+  return Buffer.concat(chunks);
+}
+
+async function archiveBinary(message, when, { keepBytes = false } = {}, ctx) {
+  const { body, mimeType } = await messageContent(message);
   const name = buildFileName(message, mimeType, when, ctx);
   if (!keepBytes) {
     const saved = await ctx.svc.drive.uploadStream({ name, mimeType, body, date: when });
     return { saved, buffer: null, mimeType };
   }
-  const chunks = [];
-  for await (const c of body) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
-  const buffer = Buffer.concat(chunks);
+  const buffer = await readAll(body);
   const saved = await ctx.svc.drive.uploadStream({ name, mimeType, body: Readable.from(buffer), date: when });
   return { saved, buffer, mimeType };
 }
@@ -1626,6 +1685,104 @@ async function linkRichMenuFor(userId, lang) {
     console.warn('rich menu link failed', err?.status || err?.message || err);
     return { menuSwitched: false };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Blood-pressure log (a group with it switched on)
+// ---------------------------------------------------------------------------
+
+function bpAppUrl(ctx) {
+  return config.liffId ? liffUrl(`/bp?ctx=${encodeURIComponent(ctx.chatId)}`) : '';
+}
+
+async function setBpLog(ctx, on) {
+  if (ctx.chatType === 'user' || ctx.tenant?.type !== 'group') return void ctx.attachments.push(textMessage(L('b_bp_groupOnly')));
+  if (on && ctx.tenant.bpLog) return void ctx.attachments.push(textMessage(L('b_bp_already')));
+  const t = await tenants.patch(ctx.chatId, { bpLog: on });
+  if (!t) return void ctx.attachments.push(textMessage(L('b_error')));
+  ctx.tenant.bpLog = on;
+  ctx.attachments.push(textMessage(on ? L('b_bp_on') : L('b_bp_off')));
+}
+
+async function bpSummary(ctx) {
+  const list = await bp.listReadings(ctx.svc);
+  const latest = list.find((r) => r.status === 'ok') || null;
+  ctx.attachments.push(bpSummaryCard(latest, bpTrend(list, { now: ctx.now, days: 7 }), { timeZone: tz, appUrl: bpAppUrl(ctx) }));
+}
+
+const memberNames = new Map(); // `${chatId}|${userId}` -> { name, at }
+/** The sender's LINE display name in this chat (who the reading belongs to, unless they say otherwise). */
+async function senderName(ctx) {
+  const key = `${ctx.chatId}|${ctx.userId}`;
+  const hit = memberNames.get(key);
+  if (hit && Date.now() - hit.at < 6 * 3_600_000) return hit.name;
+  let name = '';
+  try {
+    const p = ctx.chatType === 'room' ? await lineClient.getRoomMemberProfile(ctx.chatId, ctx.userId)
+      : ctx.chatType === 'group' ? await lineClient.getGroupMemberProfile(ctx.chatId, ctx.userId)
+        : await lineClient.getProfile(ctx.userId);
+    name = p?.displayName || '';
+  } catch { /* the person may not share a profile */ }
+  memberNames.set(key, { name, at: Date.now() });
+  return name;
+}
+
+/** "128/82 72" typed in a blood-pressure group: fills the sender's unclear photo, or a new reading. */
+async function handleBpText(typed, ctx) {
+  const pending = typed.person ? null : await bp.pendingCheck(ctx.svc, ctx.userId, { now: ctx.now });
+  if (pending) {
+    const u = await bp.updateReading(ctx.svc, pending.id, { sys: typed.sys, dia: typed.dia, pulse: typed.pulse }, { now: ctx.now });
+    ctx.attachments.push(bpReadingCard(u, { title: L('b_bp_filledTitle'), timeZone: tz, appUrl: bpAppUrl(ctx) }));
+    return;
+  }
+  const r = await bp.addReading(ctx.svc, {
+    sys: typed.sys, dia: typed.dia, pulse: typed.pulse, person: typed.person || await senderName(ctx),
+    userId: ctx.userId, source: 'text', takenAt: ctx.now.toISOString(),
+  }, { now: ctx.now });
+  if (r.duplicate) return void ctx.attachments.push(textMessage(L('b_bp_dup', { sys: r.duplicate.sys, dia: r.duplicate.dia })));
+  ctx.attachments.push(bpReadingCard(r.reading, { timeZone: tz, appUrl: bpAppUrl(ctx) }));
+}
+
+/**
+ * A photo in a blood-pressure group. The AI reads it first: a monitor photo
+ * goes to the "บันทึกความดัน" folder with its reading; anything else is
+ * archived like any other photo. Without the AI (no key, quota spent) the
+ * photo is kept as a monitor photo waiting for typed numbers.
+ */
+async function handleBpPhoto(message, ctx) {
+  const { body, mimeType } = await messageContent(message);
+  const buffer = await readAll(body);
+  const base = (mimeType || '').split(';')[0].trim().toLowerCase();
+  let read = null;
+  let noAi = !provider;
+  if (provider && isScannable(base, buffer.length)) {
+    try {
+      read = await inAiTurn(ctx, () => bp.readBpPhoto(provider, { mimeType: base, base64: buffer.toString('base64') }, { sentAt: ctx.now, timeZone: tz }));
+    } catch (err) {
+      console.error('bp photo read failed', describeError(err));
+      noAi = true;
+    }
+  }
+  if (read?.kind === 'not_bp') {
+    const name = buildFileName(message, mimeType, ctx.now, ctx);
+    const saved = await ctx.svc.drive.uploadStream({ name, mimeType, body: Readable.from(buffer), date: ctx.now });
+    ctx.attachments.push(fileCard(withThumb(saved, ctx, { mimeType }), { title: L('b_savedGroupCard') }));
+    return;
+  }
+  const fields = read?.fields || { status: 'check', takenAt: ctx.now.toISOString() };
+  // A resend of a photo already logged: nothing new to keep.
+  if (fields.status === 'ok') {
+    const dup = (await bp.listReadings(ctx.svc)).find((x) => x.status === 'ok' && x.sys === fields.sys && x.dia === fields.dia
+      && (x.pulse || null) === (fields.pulse || null) && Math.abs(Date.parse(x.takenAt) - Date.parse(fields.takenAt)) <= 20 * 60_000);
+    if (dup) return void ctx.attachments.push(textMessage(L('b_bp_dup', { sys: dup.sys, dia: dup.dia })));
+  }
+  const name = `${ctx.svc.drive.todayKey(ctx.now)}_${ctx.svc.drive.timeKey(ctx.now)}_bp${extensionFor(mimeType, 'image')}`;
+  const saved = await ctx.svc.drive.uploadToFolder({ name, mimeType, body: Readable.from(buffer), folder: bp.BP_FOLDER, date: ctx.now });
+  const r = await bp.addReading(ctx.svc, {
+    ...fields, person: await senderName(ctx), userId: ctx.userId, fileId: saved.id, fileName: saved.name, source: 'photo',
+  }, { now: ctx.now });
+  if (r.duplicate) return void ctx.attachments.push(textMessage(L('b_bp_dup', { sys: r.duplicate.sys, dia: r.duplicate.dia })));
+  ctx.attachments.push(r.reading.status === 'ok' ? bpReadingCard(r.reading, { timeZone: tz, appUrl: bpAppUrl(ctx) }) : bpCheckCard(r.reading, { noAi }));
 }
 
 function describeError(err) {

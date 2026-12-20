@@ -278,10 +278,39 @@ await check('subscriptions: forwarding link turns on, tests OK, and turns off', 
   assert(await page.getByRole('button', { name: 'เปิดใช้ลิงก์ส่วนตัว' }).count(), 'link still on');
 });
 
+const FAMILY = 'C' + '0'.repeat(31) + '6';
+await check('blood pressure: log, a photo without numbers gets them, charts draw, bad values are refused', async () => {
+  await go(page, `#/bp?ctx=${FAMILY}`);
+  await page.waitForTimeout(600);
+  assert(await page.locator('.bplatest').count(), 'no latest reading');
+  await page.locator('.bprow.check').first().click();
+  await page.waitForTimeout(900);
+  assert(await page.locator('img.hero').count(), 'photo not shown');
+  const sys = page.locator('input[inputmode="numeric"]').nth(0);
+  assert(await sys.inputValue() === '138', 'AI guess not filled in');
+  await page.locator('input[inputmode="numeric"]').nth(1).fill('140');
+  await page.getByRole('button', { name: 'บันทึก', exact: true }).click();
+  assert(await page.getByText('ตัวบนต้องมากกว่าตัวล่าง').count(), 'systolic below diastolic accepted');
+  await page.locator('input[inputmode="numeric"]').nth(1).fill('86');
+  await page.getByRole('button', { name: 'บันทึก', exact: true }).click();
+  await page.waitForTimeout(1000);
+  assert(await page.locator('.bprow.check').count() === 0, 'still waiting for numbers');
+  await go(page, `#/bp/chart?ctx=${FAMILY}`);
+  await page.waitForTimeout(700);
+  assert(await page.locator('svg.chart').count() === 2, 'charts missing');
+  assert(await page.locator('svg.chart circle').count() > 5, 'no points');
+  await page.getByRole('radio', { name: '7 วัน' }).click();
+  await page.waitForTimeout(300);
+  assert(await page.getByText('เทียบกับช่วงก่อนหน้า').count(), 'no comparison tile');
+  await go(page, '#/bp?ctx=' + 'C' + '0'.repeat(31) + '5');
+  await page.waitForTimeout(600);
+  assert(await page.getByText('กลุ่มนี้ยังไม่ได้เปิดบันทึกความดัน').count(), 'switched-off group shows data');
+});
+
 for (const [w, hgt] of [[320, 740], [390, 844], [1280, 900]]) {
   await check(`no horizontal scroll at ${w}px on every tab`, async () => {
     const p3 = await open({ width: w, height: hgt });
-    for (const hsh of ['#/today', '#/reminders', '#/reminder/new', '#/deadlines', '#/deadline/d2', '#/deadline-alerts', '#/library', '#/file/f3', '#/me', '#/subscriptions', '#/subscription/new', '#/subscriptions/connect']) {
+    for (const hsh of ['#/today', '#/reminders', '#/reminder/new', '#/deadlines', '#/deadline/d2', '#/deadline-alerts', '#/library', '#/file/f3', '#/me', '#/subscriptions', '#/subscription/new', '#/subscriptions/connect', `#/bp?ctx=${FAMILY}`, `#/bp/chart?ctx=${FAMILY}`, `#/bp/new?ctx=${FAMILY}`]) {
       await go(p3, hsh);
       await p3.waitForTimeout(400);
       const over = await p3.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);

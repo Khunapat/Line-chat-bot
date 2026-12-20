@@ -298,3 +298,28 @@ a{color:inherit}
   .dlc{grid-template-columns:auto 1fr;}
   .dlc .more{grid-column:2;justify-self:end;margin-top:-8px}
 }
+
+/* blood pressure */
+.lvl{display:inline-flex;align-items:center;font:700 12px/1.5 "Bai Jamjuree",sans-serif;padding:1px 9px;border-radius:999px;border:1.5px solid var(--ink);color:#FFFFFF;white-space:nowrap}
+.lvl-normal{background:#5E7048}.lvl-elevated{background:#A86A12}.lvl-high{background:var(--urgent)}.lvl-veryhigh{background:#7E2316}.lvl-low{background:#3F6E8C}
+.bpv{font-size:34px;line-height:1.15;font-variant-numeric:tabular-nums}
+.bpv.sm{font-size:20px}
+.lv-high,.lv-veryhigh{color:var(--urgent)}.lv-elevated{color:#8A5A10}
+.bprow{display:grid;grid-template-columns:52px 1fr 44px;gap:10px;align-items:center;padding:10px 12px;border:2px solid var(--ink);border-radius:10px;background:var(--raised);text-decoration:none;color:var(--ink);min-width:0}
+.bprow > div{min-width:0}
+.bprow .tm{font-variant-numeric:tabular-nums}
+.bprow.check{border-style:dashed;background:var(--warn)}
+.bpthumb{width:72px;height:72px;object-fit:cover;border-radius:10px;border:2px solid var(--ink);background:var(--quiet);flex:none}
+.bpthumb.sm{width:44px;height:44px;border-width:1.5px}
+.chart{width:100%;height:auto;display:block}
+.chart text{font:11px "Bai Jamjuree",system-ui,sans-serif;fill:#686458}
+.chart text.ref{font-weight:700;fill:#3B3B3B}
+.lg-sys,.lg-dia,.lg-lvl{display:inline-block;width:14px;height:4px;border-radius:2px}
+.lg-sys{background:#B5482F}.lg-dia{background:#3F6E8C;height:10px;width:10px;border:2px solid #3F6E8C;background:#FFFFFF;border-radius:2px}
+.lg-lvl{width:10px;height:10px;border:1.5px solid var(--ink)}
+.lvbar{display:flex;height:18px;border:2px solid var(--ink);border-radius:999px;overflow:hidden}
+.lvbar i{display:block;min-width:4px}
+.stats .st.up b{color:var(--urgent)}
+.bptable{width:100%;border-collapse:collapse;font-size:14px}
+.bptable th,.bptable td{text-align:left;padding:6px 4px;border-bottom:1px solid var(--line)}
+.bptable td{font-variant-numeric:tabular-nums}

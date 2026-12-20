@@ -1,0 +1,116 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { parseBpText, validReading, bpLevel, pulseLevel, summarize, dailySeries, trend } from '../web/shared/bp.js';
+import { makeSvc } from './helpers/appFakes.js';
+import * as bp from '../src/bpService.js';
+
+const TZ = 'Asia/Bangkok';
+
+test('typed readings: common shapes, Thai digits, a name in front', () => {
+  const cases = [
+    ['128/82 72', { sys: 128, dia: 82, pulse: 72, person: '' }],
+    ['128/82 ชีพจร 72', { sys: 128, dia: 82, pulse: 72, person: '' }],
+    ['แม่ 135/88 p 80', { sys: 135, dia: 88, pulse: 80, person: 'แม่' }],
+    ['SYS 128 DIA 82 PUL 72', { sys: 128, dia: 82, pulse: 72, person: '' }],
+    ['ความดัน 120/80', { sys: 120, dia: 80, pulse: null, person: '' }],
+    ['๑๒๘/๘๒ ๗๒', { sys: 128, dia: 82, pulse: 72, person: '' }],
+    ['ยายวัดเมื่อเช้า 150/95 ชีพจร 75 ครับ', { sys: 150, dia: 95, pulse: 75, person: 'ยาย' }],
+  ];
+  for (const [text, want] of cases) {
+    const r = parseBpText(text);
+    assert.ok(r, text);
+    for (const [k, v] of Object.entries(want)) assert.equal(r[k], v, `${k} in ${text}`);
+    assert.equal(r.strict, true, text);
+  }
+});
+
+test('typed readings: dates, phone numbers and impossible values are not readings', () => {
+  for (const t of ['วันนี้ไปตลาด 2/3 ร้าน', 'เบอร์ 081/234 5678', '90/128', 'ประชุม 10/12 เวลา 14:00', '300/100', '120/80 999', 'hello', '']) {
+    assert.equal(parseBpText(t), null, t);
+  }
+});
+
+test('validation and levels', () => {
+  assert.equal(validReading({ sys: 120, dia: 80 }), true);
+  assert.equal(validReading({ sys: 120, dia: 80, pulse: 72 }), true);
+  assert.equal(validReading({ sys: 80, dia: 120 }), false);
+  assert.equal(validReading({ sys: 120, dia: 80, pulse: 10 }), false);
+  assert.equal(validReading({ sys: '', dia: 80 }), false);
+  assert.equal(bpLevel(118, 76), 'normal');
+  assert.equal(bpLevel(132, 80), 'elevated');
+  assert.equal(bpLevel(128, 92), 'high'); // diastolic alone decides
+  assert.equal(bpLevel(182, 100), 'veryhigh');
+  assert.equal(bpLevel(85, 55), 'low');
+  assert.equal(bpLevel(null, 80), '');
+  assert.equal(pulseLevel(45), 'low');
+  assert.equal(pulseLevel(72), 'normal');
+  assert.equal(pulseLevel(110), 'high');
+  assert.equal(pulseLevel(null), '');
+});
+
+const r = (takenAt, sys, dia, pulse = 70, extra = {}) => ({ id: takenAt, takenAt, sys, dia, pulse, status: 'ok', ...extra });
+
+test('summary, daily averages and the weekly trend', () => {
+  const list = [
+    r('2026-12-18T01:00:00Z', 130, 85, 70), // 08:00 Bangkok
+    r('2026-12-18T12:00:00Z', 140, 90, 80), // 19:00
+    r('2026-12-19T01:00:00Z', 120, 80, 60),
+    r('2026-12-19T02:00:00Z', 0, 0, 0, { status: 'check', sys: null, dia: null }),
+  ];
+  const s = summarize(list, { timeZone: TZ });
+  assert.equal(s.n, 3);
+  assert.deepEqual([s.sys, s.dia, s.pulse], [130, 85, 70]);
+  assert.equal(s.highest.sys, 140);
+  assert.equal(s.lowest.sys, 120);
+  assert.deepEqual([s.morning.n, s.morning.sys, s.evening.n, s.evening.sys], [2, 125, 1, 140]);
+  assert.deepEqual(dailySeries(list, { timeZone: TZ }).map((d) => [d.day, d.sys, d.n]), [['2026-12-18', 135, 2], ['2026-12-19', 120, 1]]);
+  const t = trend([...list, r('2026-12-10T01:00:00Z', 150, 95)], { now: new Date('2026-12-20T00:00:00Z'), days: 7 });
+  assert.deepEqual([t.cur.sys, t.prev.sys, t.dSys, t.dDia], [130, 150, -20, -10]);
+  assert.equal(trend([], { now: new Date() }).dSys, null);
+});
+
+test('AI answers: trusted numbers, unclear numbers, not a monitor, the monitor clock', () => {
+  const sentAt = new Date('2026-12-20T01:30:00Z'); // 08:30 Bangkok
+  const base = { is_bp_monitor: true, readable: true, systolic: 128, diastolic: 82, pulse: 72, irregular_heartbeat: false, display_date: '', display_time: '', confidence: 0.92 };
+  const ok = bp.readingFromAi(base, { sentAt, timeZone: TZ });
+  assert.equal(ok.fields.status, 'ok');
+  assert.equal(ok.fields.takenAt, sentAt.toISOString());
+  const clock = bp.readingFromAi({ ...base, display_date: '2026-12-20', display_time: '08:05' }, { sentAt, timeZone: TZ });
+  assert.equal(clock.fields.takenAt, '2026-12-20T01:05:00.000Z');
+  // a monitor whose clock was never set keeps the time the photo was sent
+  const old = bp.readingFromAi({ ...base, display_date: '2020-01-01', display_time: '00:00' }, { sentAt, timeZone: TZ });
+  assert.equal(old.fields.takenAt, sentAt.toISOString());
+  assert.equal(old.fields.displayTime, '2020-01-01T00:00');
+  const unsure = bp.readingFromAi({ ...base, confidence: 0.4 }, { sentAt, timeZone: TZ });
+  assert.equal(unsure.fields.status, 'check');
+  assert.equal(unsure.fields.sys, null);
+  assert.equal(bp.readingFromAi({ ...base, systolic: 82, diastolic: 128 }, { sentAt, timeZone: TZ }).fields.status, 'check');
+  assert.equal(bp.readingFromAi({ ...base, is_bp_monitor: false }, { sentAt, timeZone: TZ }).kind, 'not_bp');
+  assert.deepEqual(bp.BP_SCHEMA.required.slice().sort(), Object.keys(bp.BP_SCHEMA.properties).sort());
+});
+
+test('readings: save, resend is a duplicate, fix an unreadable photo, edit, delete', async () => {
+  const svc = makeSvc({ id: 'C' + '1'.repeat(32), type: 'group' });
+  const now = new Date('2026-12-20T01:30:00Z');
+  const a = await bp.addReading(svc, { sys: 128, dia: 82, pulse: 72, person: 'แม่', userId: 'U1', source: 'text', takenAt: now.toISOString() }, { now });
+  assert.ok(a.reading);
+  const again = await bp.addReading(svc, { sys: 128, dia: 82, pulse: 72, person: 'แม่', userId: 'U1', takenAt: new Date(now.getTime() + 5 * 60_000).toISOString() }, { now });
+  assert.equal(again.duplicate.id, a.reading.id);
+  // the same numbers for someone else are their own reading
+  assert.ok((await bp.addReading(svc, { sys: 128, dia: 82, pulse: 72, person: 'พ่อ', takenAt: now.toISOString() }, { now })).reading);
+  await assert.rejects(bp.addReading(svc, { sys: 80, dia: 120 }, { now }), (e) => e.code === 'invalid');
+
+  const photo = await bp.addReading(svc, { status: 'check', userId: 'U2', fileId: 'f1', source: 'photo', takenAt: now.toISOString() }, { now });
+  assert.equal((await bp.pendingCheck(svc, 'U2', { now })).id, photo.reading.id);
+  assert.equal(await bp.pendingCheck(svc, 'U1', { now }), null);
+  assert.equal(await bp.pendingCheck(svc, 'U2', { now: new Date(now.getTime() + 2 * 3_600_000) }), null);
+  const fixed = await bp.updateReading(svc, photo.reading.id, { sys: 141, dia: 92, pulse: 80 }, { now });
+  assert.equal(fixed.status, 'ok');
+  await assert.rejects(bp.updateReading(svc, photo.reading.id, { sys: 50 }, { now }), (e) => e.code === 'invalid');
+  assert.equal((await bp.getReading(svc, photo.reading.id)).sys, 141, 'a refused edit changes nothing');
+  assert.equal((await bp.updateReading(svc, a.reading.id, { person: '  แม่  ', pulse: '' }, { now })).pulse, null);
+  assert.equal((await bp.listReadings(svc)).length, 3);
+  assert.equal((await bp.deleteReading(svc, a.reading.id)).id, a.reading.id);
+  assert.equal(await bp.deleteReading(svc, a.reading.id), null);
+  assert.equal(await bp.updateReading(svc, 'nope', { sys: 120 }, { now }), null);
+});

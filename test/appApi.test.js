@@ -428,3 +428,62 @@ test('forwarding link: shown only to its owner, regenerated, switched off', asyn
   assert.deepEqual(off.json, { enabled: false });
   assert.equal((await call('GET', '/subscriptions')).json.hook.enabled, false);
 });
+
+// --------------------------------------------------------- blood pressure
+
+test('blood-pressure log: group members only, and only where it is switched on', async () => {
+  tenants.reg.get(GROUP).bpLog = true;
+  const svc = tenants.svcs.get(GROUP);
+  const bpMod = await import('../src/bpService.js');
+  await bpMod.addReading(svc, { sys: 128, dia: 82, pulse: 72, person: 'แม่', fileId: 'fB1', source: 'photo', takenAt: '2026-10-07T01:00:00Z' }, { now: NOW });
+  await bpMod.addReading(svc, { status: 'check', fileId: 'fB2', source: 'photo', takenAt: '2026-10-07T02:00:00Z', ai: { sys: 138, dia: 88, pulse: 70, confidence: 0.4 } }, { now: NOW });
+
+  const asBob = await call('GET', `/bp?ctx=${GROUP}`, { uid: BOB }); // a member
+  assert.equal(asBob.status, 200);
+  assert.equal(asBob.json.group.name, 'Study group');
+  assert.equal(asBob.json.readings.length, 2);
+  const [check, ok] = asBob.json.readings; // newest first
+  assert.equal(ok.sys, 128);
+  assert.match(ok.thumb, /thumb\/C1+\/fB1/);
+  assert.deepEqual(check.guess, { sys: 138, dia: 88, pulse: 70 });
+  assert.equal(check.status, 'check');
+  assert.deepEqual(asBob.json.people, ['แม่']);
+  assert.equal('userId' in ok, false, 'LINE ids are not sent to the page');
+
+  assert.equal((await call('GET', `/bp?ctx=${GROUP}`, { uid: MALLORY })).status, 403, 'not a member');
+  assert.equal((await call('GET', '/bp')).json.error, 'bp_off', 'personal library has no log');
+  assert.equal((await call('GET', `/bp?ctx=${OTHER_GROUP}`, { uid: BOB })).json.error, 'bp_off', 'switched off');
+  assert.equal((await call('GET', `/bp?ctx=${OTHER_GROUP}`, { uid: ALICE })).status, 403);
+
+  // the session lists which groups have the log
+  const s = await call('POST', '/session', { uid: null, body: { idToken: 'good-alice-token-0123456789' } });
+  assert.equal(s.json.contexts.find((c) => c.id === GROUP).bp, true);
+});
+
+test('blood-pressure log: add, fix an unclear photo, edit, delete; checks values and times', async () => {
+  const add = await call('POST', `/bp?ctx=${GROUP}`, { uid: BOB, body: { sys: 135, dia: 85, pulse: 80, date: '2026-10-07', time: '07:30', person: 'พ่อ' } });
+  assert.equal(add.status, 201);
+  assert.equal(add.json.reading.takenAt, '2026-10-07T00:30:00.000Z');
+  const dup = await call('POST', `/bp?ctx=${GROUP}`, { uid: BOB, body: { sys: 135, dia: 85, pulse: 80, date: '2026-10-07', time: '07:35', person: 'พ่อ' } });
+  assert.equal(dup.json.duplicate, true);
+  const bad = await call('POST', `/bp?ctx=${GROUP}`, { body: { sys: 80, dia: 120 } });
+  assert.equal(bad.status, 400);
+  assert.equal(bad.json.fields.values, 'invalid');
+  const future = await call('POST', `/bp?ctx=${GROUP}`, { body: { sys: 120, dia: 80, date: '2026-10-08', time: '09:00' } });
+  assert.equal(future.json.fields.when, 'future');
+  assert.equal((await call('POST', `/bp?ctx=${GROUP}`, { body: { sys: 'x', dia: 80 } })).json.fields.sys, 'invalid');
+
+  const list = (await call('GET', `/bp?ctx=${GROUP}`)).json.readings;
+  const check = list.find((x) => x.status === 'check');
+  const fixed = await call('PATCH', `/bp/${check.id}?ctx=${GROUP}`, { body: { sys: 138, dia: 88, pulse: 70 } });
+  assert.equal(fixed.json.reading.status, 'ok');
+  assert.equal((await call('PATCH', `/bp/${check.id}?ctx=${GROUP}`, { body: { dia: 200 } })).json.fields.values, 'invalid');
+  const moved = await call('PATCH', `/bp/${check.id}?ctx=${GROUP}`, { body: { date: '2026-10-06', time: '20:00', person: 'แม่', pulse: '' } });
+  assert.equal(moved.json.reading.takenAt, '2026-10-06T13:00:00.000Z');
+  assert.equal(moved.json.reading.pulse, null);
+  assert.equal((await call('PATCH', `/bp/${check.id}?ctx=${GROUP}`, { uid: MALLORY, body: { sys: 120 } })).status, 403);
+  assert.equal((await call('DELETE', `/bp/${check.id}?ctx=${GROUP}`, { uid: MALLORY })).status, 403);
+  assert.equal((await call('DELETE', `/bp/${check.id}?ctx=${GROUP}`)).status, 200);
+  assert.equal((await call('DELETE', `/bp/${check.id}?ctx=${GROUP}`)).status, 404);
+  assert.equal((await call('PATCH', `/bp/nope?ctx=${GROUP}`, { body: { sys: 120 } })).status, 404);
+});

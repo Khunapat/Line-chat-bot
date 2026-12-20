@@ -69,6 +69,7 @@ export function fakeTenants({ tenants = [], owners = [] } = {}) {
     async servicesFor(id) { return svcs.get(id) || null; },
     async groupsHostedBy(uid) { return [...reg.values()].filter((t) => t.type === 'group' && t.hostUserId === uid); },
     async remove(id) { const t = reg.get(id); reg.delete(id); svcs.delete(id); return t || null; },
+    async patch(id, fields) { if (!reg.has(id)) return null; reg.set(id, { ...reg.get(id), ...fields }); return { ...reg.get(id) }; },
     attach(id, svc) { svcs.set(id, svc); },
   };
 }

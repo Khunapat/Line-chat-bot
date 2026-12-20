@@ -129,6 +129,20 @@ export class DriveArchive {
     return decorate(data, this.todayKey(date));
   }
 
+  /**
+   * Upload into a named folder under the root (e.g. `<root>/บันทึกความดัน`),
+   * outside the day folders, so the gallery and library leave it alone.
+   */
+  async uploadToFolder({ name, mimeType, body, folder, date = new Date() }) {
+    const parentId = await this.findOrCreateFolder(folder, await this.rootFolder());
+    const { data } = await this.drive.files.create({
+      requestBody: { name, parents: [parentId] },
+      media: { mimeType: mimeType || 'application/octet-stream', body },
+      fields: FILE_FIELDS,
+    });
+    return decorate(data, this.todayKey(date));
+  }
+
   /** Append a block of text to `<root>/YYYY-MM-DD/notes.md`. */
   async appendNote(text, date = new Date()) {
     const parentId = await this.dayFolder(date);
