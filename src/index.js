@@ -794,7 +794,7 @@ async function handleText(text, ctx) {
         ? 'ข้อความนี้ดูเหมือนแจ้งเตือนจากธนาคารหรือบัตร ถ้าเป็นรายการเงิน (ตัดบัตร จ่ายเงิน ทดลองใช้ ต่ออายุ) ให้เรียก record_charge'
         : '';
       const { text: answer, attachments } = await brain.chat({
-        userId: ctx.userId, text: trimmed, hint: [hint, oppHint, moneyHint, await styleHint(ctx)].filter(Boolean).join('\n') || undefined,
+        userId: ctx.userId, text: trimmed, hint: [hint, oppHint, moneyHint, await styleHint(ctx, trimmed)].filter(Boolean).join('\n') || undefined,
         ctx: { svc: ctx.svc, tenant: ctx.tenant, tenantId: ctx.tenantId, chatId: ctx.chatId, chatType: ctx.chatType, oppHintGiven: recent.length > 0 },
       });
       if (answer) ctx.attachments.push(textMessage(answer));
@@ -1682,10 +1682,13 @@ function showLoading(ctx) {
 }
 
 /** Language and tone for the AI's reply; facts, names and amounts stay as they are. */
-async function styleHint(ctx) {
+async function styleHint(ctx, text = '') {
   const p = await prefs.get(ctx.userId).catch(() => ({ lang: 'th', tone: 'polite' }));
   const parts = [];
-  if (currentLang() === 'en') parts.push('Reply in natural, concise English. Keep file names, saved facts, titles, amounts and times exactly as stored (do not translate them).');
+  // A message written in Thai gets a Thai answer, whatever the app language (a group mixes people).
+  if (/[\u0E00-\u0E7F]/.test(text)) parts.push('ผู้ใช้พิมพ์ภาษาไทย ตอบเป็นภาษาไทย');
+  else if (currentLang() === 'en') parts.push('Reply in natural, concise English. Keep file names, saved facts, titles, amounts and times exactly as stored (do not translate them).');
+  if (ctx.tenant?.bpLog && ctx.chatType !== 'user') parts.push('กลุ่มนี้เปิดบันทึกความดันอยู่: ส่งรูปหน้าจอเครื่องวัดความดันหรือพิมพ์ค่าอย่าง "128/82 72" แล้วระบบบันทึกให้เอง ดูสรุปได้ด้วย "@' + config.botName + ' ความดัน" ถ้าถูกถามว่าทำอะไรได้ ให้บอกเรื่องนี้ด้วย');
   if (p.tone === 'friend' && ctx.chatType === 'user') parts.push('ผู้ใช้เลือกโทน "เพื่อนสนิท": คุยแบบเพื่อนสนิท สั้น กันเอง ใช้คำอย่าง ลุย จัด อ่ออ ได้บ้าง แต่ข้อมูลวัน เวลา ตัวเลข ต้องเป๊ะ');
   return parts.join('\n');
 }
